@@ -109,7 +109,13 @@ func (p *proxyBridge) proxy(w http.ResponseWriter, r *http.Request) {
 	timeout := 8 * time.Second
 	switch path {
 	case "/spaces":
-		timeout = 5 * time.Second
+		if r.Method == "POST" {
+			timeout = 20 * time.Second
+		} else {
+			timeout = 5 * time.Second
+		}
+	case "/spaces/rename", "/spaces/close":
+		timeout = 20 * time.Second
 	case "/send":
 		timeout = 20 * time.Second
 	case "/peers":
@@ -141,12 +147,12 @@ func (p *proxyBridge) proxy(w http.ResponseWriter, r *http.Request) {
 		if err == nil && !json.Valid(data) {
 			err = fmt.Errorf("invalid response from upstream: %s", resp.Status)
 		}
-		if path == "/spaces" && resp.StatusCode != 200 {
+		if path == "/spaces" && r.Method == "GET" && resp.StatusCode != 200 {
 			err = fmt.Errorf("upstream: %s", resp.Status)
 		}
 	}
 	if err != nil {
-		if path == "/spaces" {
+		if path == "/spaces" && r.Method == "GET" {
 			data, e := p.offline(r.Context(), err.Error())
 			result(w, data, e)
 			return
@@ -158,7 +164,7 @@ func (p *proxyBridge) proxy(w http.ResponseWriter, r *http.Request) {
 		reply(w, 503, out)
 		return
 	}
-	if path == "/spaces" {
+	if path == "/spaces" && r.Method == "GET" {
 		p.cache(data)
 	}
 	reply(w, resp.StatusCode, json.RawMessage(data))
@@ -178,7 +184,8 @@ func (p *proxyBridge) api(m *http.ServeMux) {
 		})
 	}
 	for _, route := range []string{
-		"GET /api/spaces", "GET /api/transcript", "GET /api/tail",
+		"GET /api/spaces", "POST /api/spaces", "POST /api/spaces/rename", "POST /api/spaces/close",
+		"GET /api/transcript", "GET /api/tail",
 		"POST /api/send", "POST /api/upload", "POST /api/peers", "POST /api/seen",
 	} {
 		m.HandleFunc(route, p.proxy)

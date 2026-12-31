@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.lansmurf.herdr"
         minSdk = 34
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.4.0"
+        versionCode = 2
+        versionName = "0.4.1"
         buildConfigField("String", "RELEASES_REPO", "\"lansmurf/herdr-mobile\"")
     }
     signingConfigs {

@@ -421,3 +421,205 @@ func (m *mac) createPeerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, current.status, current.receipt)
 }
+
+func (m *mac) reloadLayout(ctx context.Context) {
+	layout, err := m.layout(ctx)
+	if err != nil {
+		log.Printf("reload layout: %v", err)
+		return
+	}
+	m.mu.Lock()
+	m.state.spaces = layout
+	m.mu.Unlock()
+	m.hub.publish("*", true)
+}
+
+func (m *mac) hcMachines(ctx context.Context) []string {
+	out := []string{}
+	if m.hc == "" {
+		return out
+	}
+	raw, err := command(ctx, 2, m.hc, "machine", "ls", "--json")
+	if err != nil {
+		return out
+	}
+	var res struct {
+		Machines []struct {
+			Name  string `json:"name"`
+			State string `json:"state"`
+		} `json:"machines"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return out
+	}
+	for _, entry := range res.Machines {
+		name := strings.TrimSpace(entry.Name)
+		if entry.State == "connected" && name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+type createSpaceInput struct {
+	TurnID  string `json:"turn_id"`
+	Name    string `json:"name"`
+	Folder  string `json:"folder"`
+	Machine string `json:"machine"`
+}
+
+func (m *mac) createSpaceHandler(w http.ResponseWriter, r *http.Request) {
+	raw, ok := body(w, r)
+	if !ok {
+		return
+	}
+	var in createSpaceInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		fail(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		fail(w, 400, "space name is required")
+		return
+	}
+	folder := strings.TrimSpace(in.Folder)
+	machine := strings.TrimSpace(in.Machine)
+	turnID := clip(strings.TrimSpace(first(in.TurnID, r.Header.Get("X-Turn-Id"))), 64)
+	if turnID == "" {
+		turnID = uuid.NewString()[:12]
+	}
+
+	current := &turn{done: make(chan struct{})}
+	if prev, ok := m.turns.LoadOrStore(turnID, current); ok {
+		t := prev.(*turn)
+		select {
+		case <-t.done:
+			receipt := maps.Clone(t.receipt)
+			if t.status == 200 {
+				receipt["deduplicated"] = true
+			}
+			reply(w, t.status, receipt)
+			return
+		case <-r.Context().Done():
+			fail(w, 503, r.Context().Err().Error())
+			return
+		}
+	}
+
+	payload := object{
+		"name":    name,
+		"focus":   false,
+		"machine": machine,
+	}
+	if folder != "" {
+		payload["folder"] = folder
+	}
+	payloadBytes, _ := json.Marshal(payload)
+
+	bgCtx := context.WithoutCancel(r.Context())
+	out, err := command(bgCtx, 15, m.app, "do", "space.new", string(payloadBytes))
+	if err != nil {
+		current.status, current.receipt = 502, object{"error": "herdr-app space.new failed: " + err.Error()}
+	} else {
+		var res struct {
+			ID    string `json:"id"`
+			Space string `json:"space"`
+			Name  string `json:"name"`
+		}
+		_ = json.Unmarshal(out, &res)
+		spaceID := first(strings.TrimSpace(res.ID), strings.TrimSpace(res.Space))
+		spaceName := first(strings.TrimSpace(res.Name), name)
+		m.reloadLayout(bgCtx)
+		if spaceID == "" {
+			for i := len(m.snapshot().spaces) - 1; i >= 0; i-- {
+				ls := m.snapshot().spaces[i]
+				if ls.Name == spaceName {
+					spaceID = first(ls.ID, ls.Name)
+					break
+				}
+			}
+		}
+		log.Printf("created space %s (%s)", spaceName, spaceID)
+		current.status, current.receipt = 200, object{
+			"ok": true, "turn_id": turnID, "id": spaceID, "name": spaceName, "deduplicated": false,
+		}
+	}
+	close(current.done)
+	if current.status != 200 {
+		m.turns.Delete(turnID)
+	}
+	reply(w, current.status, current.receipt)
+}
+
+type renameSpaceInput struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (m *mac) renameSpaceHandler(w http.ResponseWriter, r *http.Request) {
+	raw, ok := body(w, r)
+	if !ok {
+		return
+	}
+	var in renameSpaceInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		fail(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		fail(w, 400, "space id is required")
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		fail(w, 400, "space name is required")
+		return
+	}
+	payloadBytes, _ := json.Marshal(object{"id": id, "name": name})
+	bgCtx := context.WithoutCancel(r.Context())
+	if _, err := command(bgCtx, 15, m.app, "do", "space.rename", string(payloadBytes)); err != nil {
+		fail(w, 502, "herdr-app space.rename failed: "+err.Error())
+		return
+	}
+	m.reloadLayout(bgCtx)
+	log.Printf("renamed space %s -> %s", id, name)
+	reply(w, 200, object{"ok": true, "id": id, "name": name})
+}
+
+type closeSpaceInput struct {
+	ID        string `json:"id"`
+	Confirmed bool   `json:"confirmed"`
+}
+
+func (m *mac) closeSpaceHandler(w http.ResponseWriter, r *http.Request) {
+	raw, ok := body(w, r)
+	if !ok {
+		return
+	}
+	var in closeSpaceInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		fail(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		fail(w, 400, "space id is required")
+		return
+	}
+	if !in.Confirmed {
+		fail(w, 400, "confirmation is required")
+		return
+	}
+	payloadBytes, _ := json.Marshal(object{"id": id, "confirmed": true})
+	bgCtx := context.WithoutCancel(r.Context())
+	if _, err := command(bgCtx, 15, m.app, "do", "space.close", string(payloadBytes)); err != nil {
+		fail(w, 502, "herdr-app space.close failed: "+err.Error())
+		return
+	}
+	m.reloadLayout(bgCtx)
+	log.Printf("closed space %s", id)
+	reply(w, 200, object{"ok": true, "id": id})
+}

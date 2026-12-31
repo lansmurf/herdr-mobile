@@ -91,8 +91,12 @@ data class Peer(
     }
 }
 
+data class SpaceInfo(val id: String, val name: String, val folder: String = "", val machine: String = "")
+
 data class Tree(val host: String, val online: Boolean, val offlineReason: String, val at: String,
-                val waiting: List<Question>, val spaces: List<String>, val peers: List<Peer>) {
+                val waiting: List<Question>, val spaces: List<String>, val peers: List<Peer>,
+                val spaceInfos: List<SpaceInfo> = emptyList(),
+                val hcMachines: List<String> = emptyList()) {
     fun peer(terminal: String) = peers.find { it.terminal == terminal }
 }
 data class Entry(val id: String, val role: String, val text: String, val tools: List<String>, val at: String)
@@ -125,13 +129,26 @@ private fun JSONObject.peer() = Peer(
     optBoolean("goal", false)
 )
 
-internal fun JSONObject.tree(host: String) = Tree(
-    optString("host").ifBlank { host },
-    optBoolean("online", true), optString("offline_reason"), optString("at"),
-    questions(),
-    optJSONArray("spaces")?.objects { it.getString("name") }.orEmpty(),
-    optJSONArray("peers")?.objects { it.peer() }.orEmpty()
-)
+internal fun JSONObject.tree(host: String): Tree {
+    val spaceInfos = optJSONArray("spaces")?.objects {
+        val name = it.getString("name")
+        SpaceInfo(
+            id = it.optString("id").ifBlank { name },
+            name = name,
+            folder = it.optString("folder"),
+            machine = it.optString("machine")
+        )
+    }.orEmpty()
+    return Tree(
+        optString("host").ifBlank { host },
+        optBoolean("online", true), optString("offline_reason"), optString("at"),
+        questions(),
+        spaceInfos.map { it.name },
+        optJSONArray("peers")?.objects { it.peer() }.orEmpty(),
+        spaceInfos,
+        strings("hc_machines")
+    )
+}
 
 internal fun JSONObject.transcript(terminal: String): Transcript {
     check(getString("terminal") == terminal) { "Transcript belongs to another tab" }
@@ -400,6 +417,30 @@ object Bridge {
             Peer(sp, peerName, terminal, app, status, false, 0L, 0L, false,
                 System.currentTimeMillis(), "", prompt.trim())
         }
+    }
+
+    suspend fun createSpace(name: String, folder: String = "", machine: String = "",
+                            turnId: String = UUID.randomUUID().toString()): SpaceInfo {
+        val body = JSONObject()
+            .put("turn_id", turnId)
+            .put("name", name.trim())
+            .put("folder", folder.trim())
+            .put("machine", machine.trim())
+        return request("spaces", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { it, _ ->
+            val spName = it.optString("name").ifBlank { name.trim() }
+            val spId = it.optString("id").ifBlank { spName }
+            SpaceInfo(spId, spName, folder.trim(), machine.trim())
+        }
+    }
+
+    suspend fun renameSpace(id: String, name: String) {
+        val body = JSONObject().put("id", id).put("name", name.trim())
+        request("spaces/rename", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { _, _ -> Unit }
+    }
+
+    suspend fun closeSpace(id: String) {
+        val body = JSONObject().put("id", id).put("confirmed", true)
+        request("spaces/close", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { _, _ -> Unit }
     }
 
     suspend fun apk(): BuildInfo = withContext(Dispatchers.IO) {

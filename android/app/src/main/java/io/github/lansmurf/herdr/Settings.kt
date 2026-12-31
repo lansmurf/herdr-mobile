@@ -1,11 +1,16 @@
 package io.github.lansmurf.herdr
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -35,7 +40,7 @@ enum class TextScale(val label: String, val bodySp: Float, val lineSp: Float) {
 }
 
 @Composable
-fun SettingsSheet(nav: Navigator, updater: Updater, dismiss: () -> Unit) {
+fun SettingsSheet(nav: Navigator, updater: Updater, onManageSpaces: () -> Unit = {}, dismiss: () -> Unit) {
     Sheet(dismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
@@ -45,6 +50,16 @@ fun SettingsSheet(nav: Navigator, updater: Updater, dismiss: () -> Unit) {
                 Caption("Spaces layout")
                 SegmentedRow(SpaceLayout.entries, nav.spaceLayout, { it.label }) { nav.updateSpaceLayout(it) }
                 Text(nav.spaceLayout.hint, color = Dim, fontSize = 12.5.sp, lineHeight = 17.sp)
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 46.dp).clip(RoundedCornerShape(10.dp))
+                .background(Ink).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(10.dp))
+                .clickable { dismiss(); onManageSpaces() }
+                .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Rounded.ViewAgenda, null, Modifier.size(18.dp), tint = Muted)
+                Text("Manage spaces", Modifier.weight(1f), color = Paper, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = Dim)
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Caption("Peer list")

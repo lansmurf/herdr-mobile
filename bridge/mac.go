@@ -117,6 +117,8 @@ type peer struct {
 type space struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
+	Folder  string `json:"folder,omitempty"`
+	Machine string `json:"machine,omitempty"`
 	Active  bool   `json:"active"`
 	Working int    `json:"working_count"`
 	Done    int    `json:"done_count"`
@@ -144,6 +146,19 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 	}
 	spaces := []*space{}
 	groups := map[string]*space{}
+	for _, ls := range s.spaces {
+		id := first(ls.ID, ls.Name)
+		if id == "" || groups[id] != nil {
+			continue
+		}
+		machine := ""
+		if prefix, _, ok := strings.Cut(ls.ID, "/"); ok {
+			machine = prefix
+		}
+		sp := &space{ID: id, Name: first(ls.Name, id), Folder: ls.Folder, Machine: machine, Active: ls.Active, Tabs: []peer{}}
+		groups[id] = sp
+		spaces = append(spaces, sp)
+	}
 	peers := []peer{}
 	for _, a := range order {
 		v, p := s.terms[a], places[a]
@@ -199,8 +214,8 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		if tab.MS == 0 {
 			tab.MS = v.CreatedMS
 		}
-		if strings.Contains(a, "/") {
-			tab.Host = "devbox"
+		if prefix, _, ok := strings.Cut(a, "/"); ok && prefix != "" {
+			tab.Host = prefix
 		}
 		sp := groups[p.spaceID]
 		if sp == nil {
@@ -229,7 +244,7 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		}
 		return cmp.Or(cmp.Compare(rank[b.Status], rank[a.Status]), cmp.Compare(b.MS, a.MS), cmp.Compare(a.Space, b.Space), cmp.Compare(a.Name, b.Name))
 	})
-	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers}, nil
+	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": m.hcMachines(ctx)}, nil
 }
 func (m *mac) transcript(ctx context.Context, a string, limit int) (object, error) {
 	m.mu.RLock()
@@ -413,6 +428,9 @@ func (m *mac) api(mux *http.ServeMux) {
 		mux.HandleFunc("POST "+prefix+"send", m.post)
 		mux.HandleFunc("POST "+prefix+"upload", m.uploadHandler)
 		mux.HandleFunc("POST "+prefix+"peers", m.createPeerHandler)
+		mux.HandleFunc("POST "+prefix+"spaces", m.createSpaceHandler)
+		mux.HandleFunc("POST "+prefix+"spaces/rename", m.renameSpaceHandler)
+		mux.HandleFunc("POST "+prefix+"spaces/close", m.closeSpaceHandler)
 		mux.HandleFunc("POST "+prefix+"seen", m.post)
 		mux.HandleFunc("GET "+prefix+"events", m.events)
 	}

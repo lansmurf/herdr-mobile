@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -83,5 +88,81 @@ func TestSlugifyPeer(t *testing.T) {
 	}
 	if got := slugifyPeer("", "", "claude"); got != "claude" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSpaceHandlersValidationAndDedup(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "app.log")
+	fakeApp := filepath.Join(dir, "fake-app")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"ls\" ]; then\n" +
+		"  printf '{\"spaces\":[{\"id\":\"s1\",\"name\":\"work\",\"folder\":\"/tmp/work\"}]}'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"printf '%s\\n' \"$*\" >> " + logFile + "\n" +
+		"printf '{\"id\":\"s1\",\"name\":\"work\"}'\n"
+	if err := os.WriteFile(fakeApp, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	fakeHC := filepath.Join(dir, "fake-hc")
+	hcScript := "#!/bin/sh\n" +
+		"printf '{\"machines\":[{\"name\":\"box-b\",\"state\":\"connected\"},{\"name\":\"box-off\",\"state\":\"offline\"},{\"name\":\"box-a\",\"state\":\"connected\"}]}'\n"
+	if err := os.WriteFile(fakeHC, []byte(hcScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &mac{app: fakeApp, hc: fakeHC}
+	if got := m.hcMachines(context.Background()); !slices.Equal(got, []string{"box-a", "box-b"}) {
+		t.Fatalf("hcMachines got %v", got)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		body    string
+	}{
+		{"create empty name", m.createSpaceHandler, `{"name":"  "}`},
+		{"create bad json", m.createSpaceHandler, `{`},
+		{"rename missing id", m.renameSpaceHandler, `{"name":"next"}`},
+		{"rename missing name", m.renameSpaceHandler, `{"id":"s1","name":""}`},
+		{"close missing id", m.closeSpaceHandler, `{"confirmed":true}`},
+		{"close unconfirmed", m.closeSpaceHandler, `{"id":"s1","confirmed":false}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/spaces", strings.NewReader(tc.body))
+		tc.handler(rec, req)
+		if rec.Code != 400 {
+			t.Fatalf("%s: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	body := `{"turn_id":"t-space-1","name":"work","folder":"/tmp/work"}`
+	for i := range 2 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/spaces", strings.NewReader(body))
+		m.createSpaceHandler(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("create %d: got %d (%s)", i, rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if wantDedup := i == 1; resp["deduplicated"] != wantDedup {
+			t.Fatalf("create %d: deduplicated=%v, want %v", i, resp["deduplicated"], wantDedup)
+		}
+	}
+
+	logged, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], `"machine":""`) || !strings.Contains(lines[0], `"focus":false`) {
+		t.Fatalf("unexpected space.new calls: %q", string(logged))
+	}
+	if got := m.snapshot().spaces; len(got) != 1 || got[0].ID != "s1" {
+		t.Fatalf("expected reloaded layout, got %+v", got)
 	}
 }

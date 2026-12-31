@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package io.github.lansmurf.herdr
 
 import androidx.compose.foundation.*
@@ -19,9 +21,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -51,6 +55,7 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
     var settingsOpen by remember { mutableStateOf(false) }
     var newPeerOpen by remember { mutableStateOf(false) }
     var machinesOpen by remember { mutableStateOf(false) }
+    var manageSpacesOpen by remember { mutableStateOf(false) }
     val activeMachine = MachineStore.active
     val online = nav.tree.value?.online == true && nav.tree.error == null
     val currentPeer = if (nav.showQuickReturn && query.isEmpty()) nav.peer else null
@@ -121,7 +126,8 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
         nav.tree.Content({ nav.refresh++ }) { tree ->
             if (!tree.online) Caption("${tree.offlineReason} · Snapshot ${date(tree.at)}",
                 modifier = Modifier.padding(12.dp))
-            SpaceTabs(tree, nav, query.trim(), currentPeer, resume) { peer ->
+            SpaceTabs(tree, nav, query.trim(), currentPeer, resume,
+                onManageSpaces = { focus.clearFocus(); manageSpacesOpen = true }) { peer ->
                 nav.query = ""
                 enter(peer)
             }
@@ -139,7 +145,13 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
             nav.linkingMachine = true
         }
     )
-    if (settingsOpen) SettingsSheet(nav, updater) { settingsOpen = false }
+    if (settingsOpen) SettingsSheet(
+        nav = nav,
+        updater = updater,
+        onManageSpaces = { manageSpacesOpen = true },
+        dismiss = { settingsOpen = false }
+    )
+    if (manageSpacesOpen) ManageSpacesSheet(nav) { manageSpacesOpen = false }
     if (newPeerOpen) NewPeerSheet(nav, { newPeerOpen = false }) { created ->
         newPeerOpen = false
         nav.query = ""
@@ -284,8 +296,340 @@ private fun QuickReturnPill(peer: Peer, resume: () -> Unit, modifier: Modifier =
 }
 
 @Composable
+private fun ManageSpacesButton(onClick: () -> Unit) {
+    Row(Modifier.height(28.dp).clip(RoundedCornerShape(8.dp))
+        .background(Selected).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(8.dp))
+        .clickable(onClick = onClick)
+        .padding(horizontal = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Icon(Icons.Rounded.Edit, null, Modifier.size(13.dp), tint = Muted)
+        Text("Edit", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun ManageSpacesSheet(nav: Navigator, dismiss: () -> Unit) {
+    val tree = nav.tree.value
+    val spaceInfos = remember(tree) {
+        val infos = tree?.spaceInfos.orEmpty()
+        if (infos.isNotEmpty()) infos else tree?.spaces.orEmpty().map { SpaceInfo(it, it) }
+    }
+    val hcMachines = tree?.hcMachines.orEmpty()
+    val scope = rememberCoroutineScope()
+
+    var creating by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newFolder by remember { mutableStateOf("") }
+    var newMachine by remember { mutableStateOf("") }
+    var createTurnId by remember { mutableStateOf(UUID.randomUUID().toString()) }
+
+    var renamingId by remember { mutableStateOf<String?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var confirmClose by remember { mutableStateOf<SpaceInfo?>(null) }
+
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun resetCreateTurn() {
+        createTurnId = UUID.randomUUID().toString()
+        error = null
+    }
+
+    suspend fun syncTree() {
+        try {
+            nav.tree.accept(Bridge.spaces())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+        nav.refresh++
+    }
+
+    Sheet(dismiss, locked = busy) {
+        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
+            .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Heading("Spaces", Modifier.weight(1f))
+                Row(Modifier.height(34.dp).clip(RoundedCornerShape(9.dp))
+                    .background(if (creating) Selected else Paper)
+                    .border(BorderStroke(.5.dp, if (creating) Edge else Paper), RoundedCornerShape(9.dp))
+                    .clickable(enabled = !busy) {
+                        creating = !creating
+                        error = null
+                        if (creating) resetCreateTurn()
+                    }
+                    .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(if (creating) Icons.Rounded.Close else Icons.Rounded.Add, null,
+                        Modifier.size(16.dp), tint = if (creating) Muted else Ink)
+                    Text(if (creating) "Cancel" else "New space",
+                        color = if (creating) Muted else Ink,
+                        fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            if (creating) {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(Ink).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(12.dp))
+                    .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Caption("Name")
+                        Box(Modifier.fillMaxWidth().height(42.dp).clip(RoundedCornerShape(9.dp))
+                            .background(Panel).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(9.dp))
+                            .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.CenterStart) {
+                            BasicTextField(newName, { newName = it; resetCreateTurn() }, Modifier.fillMaxWidth(),
+                                enabled = !busy, singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = Paper, fontSize = 14.5.sp),
+                                cursorBrush = SolidColor(Paper)) { input ->
+                                if (newName.isEmpty()) Text("e.g. backend", color = Dim, fontSize = 14.5.sp)
+                                input()
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Caption("Folder (optional)")
+                        Box(Modifier.fillMaxWidth().height(42.dp).clip(RoundedCornerShape(9.dp))
+                            .background(Panel).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(9.dp))
+                            .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.CenterStart) {
+                            BasicTextField(newFolder, { newFolder = it; resetCreateTurn() }, Modifier.fillMaxWidth(),
+                                enabled = !busy, singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = Paper, fontSize = 14.sp),
+                                cursorBrush = SolidColor(Paper)) { input ->
+                                if (newFolder.isEmpty()) Text("e.g. ~/code/app", color = Dim, fontSize = 14.sp)
+                                input()
+                            }
+                        }
+                    }
+                    if (hcMachines.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Caption("Machine")
+                            val choices = listOf("" to "Local") + hcMachines.map { it to it }
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                choices.forEach { (value, label) ->
+                                    val selected = newMachine == value
+                                    Box(Modifier.height(34.dp).clip(RoundedCornerShape(9.dp))
+                                        .background(if (selected) Color(0xFF1E212B) else Panel)
+                                        .border(BorderStroke(.5.dp, if (selected) Edge else SubtleLine), RoundedCornerShape(9.dp))
+                                        .clickable(enabled = !busy) { newMachine = value; resetCreateTurn() }
+                                        .padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center) {
+                                        Text(label, color = if (selected) Paper else Muted, fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            if (busy || newName.isBlank()) return@Button
+                            busy = true
+                            error = null
+                            scope.launch {
+                                try {
+                                    Bridge.createSpace(newName, newFolder, newMachine, createTurnId)
+                                    newName = ""
+                                    newFolder = ""
+                                    newMachine = ""
+                                    creating = false
+                                    resetCreateTurn()
+                                    syncTree()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Could not create space"
+                                } finally {
+                                    busy = false
+                                }
+                            }
+                        },
+                        enabled = !busy && newName.isNotBlank(),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Ink)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Creating…", fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Text("Create space", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            error?.let { Caption(it, Amber) }
+
+            if (spaceInfos.isEmpty()) {
+                Caption("No spaces yet", Dim, Modifier.padding(vertical = 8.dp))
+            } else {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(Ink).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(12.dp))) {
+                    spaceInfos.forEachIndexed { idx, sp ->
+                        val tabCount = tree?.peers?.count { it.space == sp.name } ?: 0
+                        val tabLabel = if (tabCount == 1) "1 tab" else "$tabCount tabs"
+                        val caption = listOfNotNull(
+                            tabLabel,
+                            sp.machine.takeIf { it.isNotBlank() },
+                            sp.folder.takeIf { it.isNotBlank() }
+                        ).joinToString(" · ")
+                        val isRenaming = renamingId == sp.id
+
+                        if (isRenaming) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Box(Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(9.dp))
+                                    .background(Panel).border(BorderStroke(.5.dp, Edge), RoundedCornerShape(9.dp))
+                                    .padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.CenterStart) {
+                                    BasicTextField(renameDraft, { renameDraft = it }, Modifier.fillMaxWidth(),
+                                        enabled = !busy, singleLine = true,
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = Paper, fontSize = 14.5.sp),
+                                        cursorBrush = SolidColor(Paper))
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = { renamingId = null; error = null }, enabled = !busy) {
+                                        Text("Cancel", color = Muted)
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Button(
+                                        onClick = {
+                                            val trimmed = renameDraft.trim()
+                                            if (busy || trimmed.isEmpty()) return@Button
+                                            if (trimmed == sp.name) {
+                                                renamingId = null
+                                                return@Button
+                                            }
+                                            busy = true
+                                            error = null
+                                            scope.launch {
+                                                try {
+                                                    Bridge.renameSpace(sp.id, trimmed)
+                                                    if (nav.selectedSpace == sp.name) nav.selectedSpace = trimmed
+                                                    if (nav.drilledSpace == sp.name) nav.drilledSpace = trimmed
+                                                    renamingId = null
+                                                    syncTree()
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    error = e.message ?: "Could not rename space"
+                                                } finally {
+                                                    busy = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !busy && renameDraft.isNotBlank(),
+                                        shape = RoundedCornerShape(9.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Save", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(sp.name, color = Paper, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(caption, color = PreviewInk, fontSize = 12.5.sp, lineHeight = 17.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        renamingId = sp.id
+                                        renameDraft = sp.name
+                                        error = null
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Edit, "Rename ${sp.name}", Modifier.size(18.dp), tint = Muted)
+                                }
+                                IconButton(
+                                    onClick = { confirmClose = sp; error = null },
+                                    enabled = !busy,
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, "Close ${sp.name}", Modifier.size(18.dp), tint = Red)
+                                }
+                            }
+                        }
+                        if (idx < spaceInfos.lastIndex) HorizontalDivider(thickness = .5.dp, color = SubtleLine)
+                    }
+                }
+            }
+        }
+    }
+
+    confirmClose?.let { target ->
+        val count = tree?.peers?.count { it.space == target.name } ?: 0
+        val tabPhrase = if (count == 1) "1 tab" else "$count tabs"
+        AlertDialog(
+            onDismissRequest = { if (!busy) confirmClose = null },
+            containerColor = Panel,
+            titleContentColor = Paper,
+            textContentColor = Body,
+            title = { Text("Close ${target.name}?", fontWeight = FontWeight.SemiBold) },
+            text = { Text("Close ${target.name} and end its $tabPhrase?") },
+            dismissButton = {
+                TextButton(onClick = { confirmClose = null }, enabled = !busy) {
+                    Text("Cancel", color = Muted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (busy) return@Button
+                        busy = true
+                        error = null
+                        scope.launch {
+                            try {
+                                Bridge.closeSpace(target.id)
+                                if (nav.selectedSpace == target.name) nav.selectedSpace = null
+                                if (nav.drilledSpace == target.name) nav.drilledSpace = null
+                                confirmClose = null
+                                syncTree()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = e.message ?: "Could not close space"
+                                confirmClose = null
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = Red, contentColor = Paper),
+                    shape = RoundedCornerShape(9.dp)
+                ) {
+                    Text(if (busy) "Closing…" else "Close space", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
+    }
+}
+
+@Composable
 private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
-                      currentPeer: Peer?, resume: () -> Unit, enter: (Peer) -> Unit) {
+                      currentPeer: Peer?, resume: () -> Unit,
+                      onManageSpaces: () -> Unit, enter: (Peer) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val openManage = {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        onManageSpaces()
+    }
     val rail = rememberLazyListState()
     val tabs = rememberLazyListState()
     val overview = rememberLazyListState()
@@ -338,11 +682,13 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
         }
         layout == SpaceLayout.Bottom -> {
             Column(freezeModifier) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(space ?: "Active", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Caption(peers.size.toString(), Dim)
+                    Spacer(Modifier.weight(1f))
+                    ManageSpacesButton(onManageSpaces)
                 }
                 HorizontalDivider(thickness = .5.dp, color = SubtleLine)
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -352,7 +698,7 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
                     if (currentPeer != null) QuickReturnPill(currentPeer, resume, Modifier.align(Alignment.BottomEnd))
                 }
                 Rule()
-                BottomSpaceDock(tree, spaces, active.size, space) { nav.selectedSpace = it }
+                BottomSpaceDock(tree, spaces, active.size, space, onLongClick = openManage) { nav.selectedSpace = it }
             }
         }
         layout == SpaceLayout.Left -> {
@@ -368,7 +714,10 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
                             Row(Modifier.fillMaxWidth().height(40.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (selectedHere) Selected else Color.Transparent)
-                                .clickable { nav.selectedSpace = name }.padding(horizontal = 9.dp),
+                                .combinedClickable(
+                                    onClick = { nav.selectedSpace = name },
+                                    onLongClick = openManage
+                                ).padding(horizontal = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Text(name ?: "Active", Modifier.weight(1f), color = if (selectedHere) Paper else Muted,
@@ -396,49 +745,63 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
         else -> {
             Box(freezeModifier) {
                 if (drilled == null) {
-                    LazyColumn(Modifier.fillMaxSize(), state = overview,
-                        contentPadding = PaddingValues(top = 6.dp, bottom = if (currentPeer != null) 76.dp else 20.dp)) {
-                        itemsIndexed(spaces, key = { _, it -> if (it == null) "ov/active" else "ov/$it" }) { idx, name ->
-                            val group = if (name == null) active else tree.peers.filter { it.space == name }
-                            val topState = group.minByOrNull { it.priority }?.activity ?: ActivityState.Quiet
-                            val workingCount = group.count { it.activity == ActivityState.Working }
-                            val asksCount = group.count { it.activity == ActivityState.Asks || it.activity == ActivityState.Blocked }
-                            val waitingCount = group.count { it.activity == ActivityState.Waiting }
-                            val subtitle = when {
-                                group.isEmpty() -> "No tabs"
-                                name == null -> group.take(3).joinToString(", ") { "${it.space}/${it.name}" }
-                                else -> {
-                                    val stats = buildList {
-                                        if (asksCount > 0) add("$asksCount needs you")
-                                        if (workingCount > 0) add("$workingCount working")
-                                        if (waitingCount > 0) add("$waitingCount waiting")
+                    Column(Modifier.fillMaxSize()) {
+                        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Spaces", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Caption(tree.spaces.size.toString(), Dim)
+                            Spacer(Modifier.weight(1f))
+                            ManageSpacesButton(onManageSpaces)
+                        }
+                        HorizontalDivider(thickness = .5.dp, color = SubtleLine)
+                        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = overview,
+                            contentPadding = PaddingValues(top = 6.dp, bottom = if (currentPeer != null) 76.dp else 20.dp)) {
+                            itemsIndexed(spaces, key = { _, it -> if (it == null) "ov/active" else "ov/$it" }) { idx, name ->
+                                val group = if (name == null) active else tree.peers.filter { it.space == name }
+                                val topState = group.minByOrNull { it.priority }?.activity ?: ActivityState.Quiet
+                                val workingCount = group.count { it.activity == ActivityState.Working }
+                                val asksCount = group.count { it.activity == ActivityState.Asks || it.activity == ActivityState.Blocked }
+                                val waitingCount = group.count { it.activity == ActivityState.Waiting }
+                                val subtitle = when {
+                                    group.isEmpty() -> "No tabs"
+                                    name == null -> group.take(3).joinToString(", ") { "${it.space}/${it.name}" }
+                                    else -> {
+                                        val stats = buildList {
+                                            if (asksCount > 0) add("$asksCount needs you")
+                                            if (workingCount > 0) add("$workingCount working")
+                                            if (waitingCount > 0) add("$waitingCount waiting")
+                                        }
+                                        val names = group.filter { it.activity != ActivityState.Quiet }
+                                            .ifEmpty { group }.take(3).joinToString(", ") { it.name }
+                                        if (stats.isNotEmpty()) "${stats.joinToString(" · ")} · $names" else names
                                     }
-                                    val names = group.filter { it.activity != ActivityState.Quiet }
-                                        .ifEmpty { group }.take(3).joinToString(", ") { it.name }
-                                    if (stats.isNotEmpty()) "${stats.joinToString(" · ")} · $names" else names
                                 }
-                            }
-                            Row(Modifier.fillMaxWidth()
-                                .clickable { nav.drilledSpace = name ?: ACTIVE_DRILL }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(name ?: "Active", color = if (topState != ActivityState.Quiet || name == null) Paper else Body,
-                                            fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold,
+                                Row(Modifier.fillMaxWidth()
+                                    .combinedClickable(
+                                        onClick = { nav.drilledSpace = name ?: ACTIVE_DRILL },
+                                        onLongClick = openManage
+                                    )
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(name ?: "Active", color = if (topState != ActivityState.Quiet || name == null) Paper else Body,
+                                                fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Caption(group.size.toString(), Dim)
+                                        }
+                                        Text(subtitle, color = PreviewInk, fontSize = 13.sp, lineHeight = 18.sp,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Caption(group.size.toString(), Dim)
                                     }
-                                    Text(subtitle, color = PreviewInk, fontSize = 13.sp, lineHeight = 18.sp,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (topState != ActivityState.Quiet) RailGlyph(topState)
+                                    Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = Dim)
                                 }
-                                if (topState != ActivityState.Quiet) RailGlyph(topState)
-                                Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = Dim)
+                                if (idx < spaces.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 16.dp),
+                                    thickness = .5.dp, color = SubtleLine)
                             }
-                            if (idx < spaces.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 16.dp),
-                                thickness = .5.dp, color = SubtleLine)
                         }
                     }
                 } else {
@@ -470,7 +833,7 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
 
 @Composable
 private fun BottomSpaceDock(tree: Tree, spaces: List<String?>, activeCount: Int,
-                            selected: String?, select: (String?) -> Unit) {
+                            selected: String?, onLongClick: () -> Unit, select: (String?) -> Unit) {
     val rows = remember(spaces) { spaces.chunked(4) }
     Column(Modifier.fillMaxWidth().background(RailBg)
         .heightIn(max = 204.dp).verticalScroll(rememberScrollState())
@@ -487,7 +850,7 @@ private fun BottomSpaceDock(tree: Tree, spaces: List<String?>, activeCount: Int,
                         .clip(RoundedCornerShape(9.dp))
                         .background(if (selectedHere) Selected else TileBg)
                         .border(BorderStroke(.5.dp, if (selectedHere) Edge else SubtleLine), RoundedCornerShape(9.dp))
-                        .clickable { select(name) }
+                        .combinedClickable(onClick = { select(name) }, onLongClick = onLongClick)
                         .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
