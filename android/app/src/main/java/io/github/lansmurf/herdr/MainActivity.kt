@@ -240,6 +240,7 @@ class Navigator(app: Application) : AndroidViewModel(app) {
 
     var selectedSpace by mutableStateOf<String?>(null)
     var drilledSpace by mutableStateOf<String?>(null)
+    var showActive by mutableStateOf(false)
     var linkingMachine by mutableStateOf(false)
 
     fun updateSpaceLayout(next: SpaceLayout) {
@@ -289,6 +290,7 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         choosingFor = null
         selectedSpace = null
         drilledSpace = null
+        showActive = false
         query = ""
         tree.clear()
         thread = Resource()
@@ -427,11 +429,13 @@ private fun Herdr(
         }
     }
     val drilled = panel && nav.spaceLayout == SpaceLayout.Drill && nav.drilledSpace != null
-    BackHandler(nav.doc != null || destination == 1 || pager.targetPage == 1 || nav.query.isNotEmpty() || drilled) {
+    val activeFilter = panel && nav.showActive
+    BackHandler(nav.doc != null || destination == 1 || pager.targetPage == 1 || nav.query.isNotEmpty() || activeFilter || drilled) {
         when {
             nav.doc != null -> nav.closeDoc()
             destination == 1 || pager.targetPage == 1 -> move(0)
             nav.query.isNotEmpty() -> { nav.query = ""; focus.clearFocus() }
+            activeFilter -> nav.showActive = false
             drilled -> nav.drilledSpace = null
         }
     }

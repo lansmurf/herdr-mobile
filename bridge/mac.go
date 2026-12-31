@@ -146,6 +146,7 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 	}
 	spaces := []*space{}
 	groups := map[string]*space{}
+	byName := map[string]*space{}
 	for _, ls := range s.spaces {
 		id := first(ls.ID, ls.Name)
 		if id == "" || groups[id] != nil {
@@ -155,8 +156,13 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		if prefix, _, ok := strings.Cut(ls.ID, "/"); ok {
 			machine = prefix
 		}
-		sp := &space{ID: id, Name: first(ls.Name, id), Folder: ls.Folder, Machine: machine, Active: ls.Active, Tabs: []peer{}}
+		name := first(ls.Name, id)
+		sp := &space{ID: id, Name: name, Folder: ls.Folder, Machine: machine, Active: ls.Active, Tabs: []peer{}}
 		groups[id] = sp
+		if sID := short(id); sID != "" {
+			groups[sID] = sp
+		}
+		byName[name] = sp
 		spaces = append(spaces, sp)
 	}
 	peers := []peer{}
@@ -219,8 +225,15 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		}
 		sp := groups[p.spaceID]
 		if sp == nil {
-			sp = &space{ID: p.spaceID, Name: p.space, Active: p.active}
+			sp = groups[short(p.spaceID)]
+		}
+		if sp == nil {
+			sp = byName[p.space]
+		}
+		if sp == nil {
+			sp = &space{ID: p.spaceID, Name: p.space, Active: p.active, Tabs: []peer{}}
 			groups[p.spaceID] = sp
+			byName[p.space] = sp
 			spaces = append(spaces, sp)
 		}
 		switch status {

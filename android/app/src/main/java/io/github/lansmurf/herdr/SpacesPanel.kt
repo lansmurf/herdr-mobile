@@ -46,7 +46,6 @@ private val TileBg = Color(0xFF111319)
 private val SubtleLine = Color(0xFF16181F)
 private val PreviewInk = Color(0xFF7D8391)
 private val DetailedInk = Color(0xFFA6ACB8)
-private const val ACTIVE_DRILL = "__active__"
 
 @Composable
 fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () -> Unit, enter: (Peer) -> Unit) {
@@ -74,6 +73,21 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                 Icon(Icons.Rounded.KeyboardArrowDown, "Switch machine", Modifier.size(16.dp), tint = Muted)
             }
             Spacer(Modifier.weight(1f))
+            val activePeers = nav.tree.value?.peers.orEmpty().filter { it.activity != ActivityState.Quiet }
+            if (activePeers.isNotEmpty() || nav.showActive) {
+                val anyWorking = activePeers.any { it.activity == ActivityState.Working }
+                Row(Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
+                    .background(if (nav.showActive) Color(0xFF1E222E) else Selected)
+                    .border(BorderStroke(.5.dp, if (nav.showActive) Paper else Edge), RoundedCornerShape(9.dp))
+                    .clickable {
+                        focus.clearFocus()
+                        nav.showActive = !nav.showActive
+                    }.padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Dot(Paper, working = anyWorking)
+                    Caption(activePeers.size.toString(), Paper)
+                }
+            }
             val waiting = nav.tree.value?.waiting.orEmpty()
             if (waiting.isNotEmpty()) {
                 Row(Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
@@ -644,23 +658,29 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
     val showTimestamps = nav.showTimestamps
     val recent = nav.recent
     val active = remember(tree) { tree.peers.filter { it.activity != ActivityState.Quiet } }
-    val spaces = remember(tree) { listOf(null) + tree.spaces }
-    val space = nav.selectedSpace?.takeIf { it in spaces }
-    val drilled = nav.drilledSpace?.takeIf { it == ACTIVE_DRILL || it in tree.spaces }
+    val spaces = remember(tree) { tree.spaces }
+    val defaultSpace = remember(tree) {
+        tree.spaceInfos.firstOrNull { it.active }?.name ?: tree.spaces.firstOrNull()
+    }
+    val space = nav.selectedSpace?.takeIf { it in spaces } ?: defaultSpace
+    val drilled = nav.drilledSpace?.takeIf { it in spaces }
+    val showingActive = nav.showActive && term.isEmpty()
     val effectiveSpace = when {
-        layout == SpaceLayout.Drill -> if (drilled == ACTIVE_DRILL) null else drilled
+        showingActive -> null
+        layout == SpaceLayout.Drill -> drilled
         else -> space
     }
-    val peers = remember(tree, effectiveSpace, term, recent) {
+    val peers = remember(tree, effectiveSpace, term, recent, showingActive) {
         val sorted = tree.peers.sortedWith(compareByDescending<Peer> { it.pinned }
             .thenBy { it.priority }.thenByDescending { it.statusMs })
         when {
             term.isNotEmpty() -> ranked(sorted, term, recent)
-            effectiveSpace == null -> sorted.filter { it.activity != ActivityState.Quiet }
+            showingActive -> sorted.filter { it.activity != ActivityState.Quiet }
+            effectiveSpace == null -> emptyList()
             else -> sorted.filter { it.space == effectiveSpace }
         }
     }
-    LaunchedEffect(term, effectiveSpace, layout) { tabs.scrollToItem(0) }
+    LaunchedEffect(term, effectiveSpace, layout, showingActive) { tabs.scrollToItem(0) }
 
     val freezeModifier = Modifier.fillMaxSize().pointerInput(Unit) {
         awaitEachGesture {
@@ -685,20 +705,30 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(space ?: "Active", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (showingActive) "Active" else (space ?: "Spaces"), color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Caption(peers.size.toString(), Dim)
                     Spacer(Modifier.weight(1f))
-                    ManageSpacesButton(onManageSpaces)
+                    if (showingActive) {
+                        TextButton(onClick = { nav.showActive = false }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)) {
+                            Caption("All spaces", Muted)
+                        }
+                    } else {
+                        ManageSpacesButton(onManageSpaces)
+                    }
                 }
                 HorizontalDivider(thickness = .5.dp, color = SubtleLine)
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    PeerList(peers, space == null, density, showTimestamps, tabs,
-                        if (space == null) "Nothing running" else "No tabs", enter,
+                    PeerList(peers, showingActive, density, showTimestamps, tabs,
+                        if (showingActive) "Nothing running" else "No tabs", enter,
                         bottomPadding = if (currentPeer != null) 72.dp else 16.dp)
                     if (currentPeer != null) QuickReturnPill(currentPeer, resume, Modifier.align(Alignment.BottomEnd))
                 }
                 Rule()
-                BottomSpaceDock(tree, spaces, active.size, space, onLongClick = openManage) { nav.selectedSpace = it }
+                BottomSpaceDock(tree, spaces, if (showingActive) null else space, onLongClick = openManage) { picked ->
+                    nav.showActive = false
+                    nav.selectedSpace = picked
+                }
             }
         }
         layout == SpaceLayout.Left -> {
@@ -707,79 +737,106 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
                     LazyColumn(Modifier.width(98.dp).fillMaxHeight().background(RailBg),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp), state = rail) {
-                        items(spaces, key = { if (it == null) "active" else "space/$it" }) { name ->
-                            val selectedHere = name == space
-                            val state = (if (name == null) active else tree.peers.filter { it.space == name })
+                        items(spaces, key = { "space/$it" }) { name ->
+                            val selectedHere = !showingActive && name == space
+                            val state = tree.peers.filter { it.space == name }
                                 .minByOrNull { it.priority }?.activity ?: ActivityState.Quiet
                             Row(Modifier.fillMaxWidth().height(40.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (selectedHere) Selected else Color.Transparent)
                                 .combinedClickable(
-                                    onClick = { nav.selectedSpace = name },
+                                    onClick = {
+                                        nav.showActive = false
+                                        nav.selectedSpace = name
+                                    },
                                     onLongClick = openManage
                                 ).padding(horizontal = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(name ?: "Active", Modifier.weight(1f), color = if (selectedHere) Paper else Muted,
+                                Text(name, Modifier.weight(1f), color = if (selectedHere) Paper else Muted,
                                     fontWeight = if (selectedHere) FontWeight.SemiBold else FontWeight.Medium,
                                     fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (name == null) {
-                                    Caption(active.size.toString(), if (selectedHere) Paper else Muted)
-                                } else if (state != ActivityState.Quiet) {
-                                    RailGlyph(state)
-                                }
+                                if (state != ActivityState.Quiet) RailGlyph(state)
                             }
-                            if (name == null) HorizontalDivider(Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                                thickness = .5.dp, color = SubtleLine)
                         }
                     }
                     VerticalDivider(thickness = .5.dp, color = SubtleLine)
-                    PeerList(peers, space == null, density, showTimestamps, tabs,
-                        if (space == null) "Nothing running" else "No tabs", enter,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                        bottomPadding = if (currentPeer != null) 72.dp else 20.dp)
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        if (showingActive) {
+                            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Active", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Caption(active.size.toString(), Dim)
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = { nav.showActive = false }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)) {
+                                    Caption("Close", Muted)
+                                }
+                            }
+                            HorizontalDivider(thickness = .5.dp, color = SubtleLine)
+                        }
+                        PeerList(peers, showingActive, density, showTimestamps, tabs,
+                            if (showingActive) "Nothing running" else "No tabs", enter,
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            bottomPadding = if (currentPeer != null) 72.dp else 20.dp)
+                    }
                 }
                 if (currentPeer != null) QuickReturnPill(currentPeer, resume, Modifier.align(Alignment.BottomEnd))
             }
         }
         else -> {
             Box(freezeModifier) {
-                if (drilled == null) {
+                if (showingActive) {
+                    Column(Modifier.fillMaxSize()) {
+                        Row(Modifier.fillMaxWidth().height(46.dp)
+                            .clickable { nav.showActive = false }
+                            .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to spaces", Modifier.size(18.dp), tint = Muted)
+                            Text("Spaces", color = Muted, fontSize = 13.5.sp)
+                            Text("/", color = Dim, fontSize = 13.5.sp)
+                            Text("Active", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Caption(peers.size.toString(), Dim)
+                        }
+                        HorizontalDivider(thickness = .5.dp, color = SubtleLine)
+                        PeerList(peers, true, density, showTimestamps, tabs, "Nothing running", enter,
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            bottomPadding = if (currentPeer != null) 72.dp else 20.dp)
+                    }
+                } else if (drilled == null) {
                     Column(Modifier.fillMaxSize()) {
                         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Spaces", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Caption(tree.spaces.size.toString(), Dim)
+                            Caption(spaces.size.toString(), Dim)
                             Spacer(Modifier.weight(1f))
                             ManageSpacesButton(onManageSpaces)
                         }
                         HorizontalDivider(thickness = .5.dp, color = SubtleLine)
                         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = overview,
                             contentPadding = PaddingValues(top = 6.dp, bottom = if (currentPeer != null) 76.dp else 20.dp)) {
-                            itemsIndexed(spaces, key = { _, it -> if (it == null) "ov/active" else "ov/$it" }) { idx, name ->
-                                val group = if (name == null) active else tree.peers.filter { it.space == name }
+                            itemsIndexed(spaces, key = { _, it -> "ov/$it" }) { idx, name ->
+                                val group = tree.peers.filter { it.space == name }
                                 val topState = group.minByOrNull { it.priority }?.activity ?: ActivityState.Quiet
                                 val workingCount = group.count { it.activity == ActivityState.Working }
                                 val asksCount = group.count { it.activity == ActivityState.Asks || it.activity == ActivityState.Blocked }
                                 val waitingCount = group.count { it.activity == ActivityState.Waiting }
-                                val subtitle = when {
-                                    group.isEmpty() -> "No tabs"
-                                    name == null -> group.take(3).joinToString(", ") { "${it.space}/${it.name}" }
-                                    else -> {
-                                        val stats = buildList {
-                                            if (asksCount > 0) add("$asksCount needs you")
-                                            if (workingCount > 0) add("$workingCount working")
-                                            if (waitingCount > 0) add("$waitingCount waiting")
-                                        }
-                                        val names = group.filter { it.activity != ActivityState.Quiet }
-                                            .ifEmpty { group }.take(3).joinToString(", ") { it.name }
-                                        if (stats.isNotEmpty()) "${stats.joinToString(" · ")} · $names" else names
+                                val subtitle = if (group.isEmpty()) "No tabs" else {
+                                    val stats = buildList {
+                                        if (asksCount > 0) add("$asksCount needs you")
+                                        if (workingCount > 0) add("$workingCount working")
+                                        if (waitingCount > 0) add("$waitingCount waiting")
                                     }
+                                    val names = group.filter { it.activity != ActivityState.Quiet }
+                                        .ifEmpty { group }.take(3).joinToString(", ") { it.name }
+                                    if (stats.isNotEmpty()) "${stats.joinToString(" · ")} · $names" else names
                                 }
                                 Row(Modifier.fillMaxWidth()
                                     .combinedClickable(
-                                        onClick = { nav.drilledSpace = name ?: ACTIVE_DRILL },
+                                        onClick = { nav.drilledSpace = name },
                                         onLongClick = openManage
                                     )
                                     .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -788,7 +845,7 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(name ?: "Active", color = if (topState != ActivityState.Quiet || name == null) Paper else Body,
+                                            Text(name, color = if (topState != ActivityState.Quiet) Paper else Body,
                                                 fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Caption(group.size.toString(), Dim)
@@ -814,13 +871,11 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to spaces", Modifier.size(18.dp), tint = Muted)
                             Text("Spaces", color = Muted, fontSize = 13.5.sp)
                             Text("/", color = Dim, fontSize = 13.5.sp)
-                            Text(if (drilled == ACTIVE_DRILL) "Active" else drilled, color = Paper,
-                                fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text(drilled, color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                             Caption(peers.size.toString(), Dim)
                         }
                         HorizontalDivider(thickness = .5.dp, color = SubtleLine)
-                        PeerList(peers, drilled == ACTIVE_DRILL, density, showTimestamps, tabs,
-                            if (drilled == ACTIVE_DRILL) "Nothing running" else "No tabs", enter,
+                        PeerList(peers, false, density, showTimestamps, tabs, "No tabs", enter,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                             bottomPadding = if (currentPeer != null) 72.dp else 20.dp)
                     }
@@ -832,8 +887,8 @@ private fun SpaceTabs(latest: Tree, nav: Navigator, term: String,
 }
 
 @Composable
-private fun BottomSpaceDock(tree: Tree, spaces: List<String?>, activeCount: Int,
-                            selected: String?, onLongClick: () -> Unit, select: (String?) -> Unit) {
+private fun BottomSpaceDock(tree: Tree, spaces: List<String>, selected: String?,
+                            onLongClick: () -> Unit, select: (String) -> Unit) {
     val rows = remember(spaces) { spaces.chunked(4) }
     Column(Modifier.fillMaxWidth().background(RailBg)
         .heightIn(max = 204.dp).verticalScroll(rememberScrollState())
@@ -843,8 +898,7 @@ private fun BottomSpaceDock(tree: Tree, spaces: List<String?>, activeCount: Int,
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 rowItems.forEach { name ->
                     val selectedHere = name == selected
-                    val state = (if (name == null) tree.peers.filter { it.activity != ActivityState.Quiet }
-                    else tree.peers.filter { it.space == name })
+                    val state = tree.peers.filter { it.space == name }
                         .minByOrNull { it.priority }?.activity ?: ActivityState.Quiet
                     Row(Modifier.weight(1f).height(36.dp)
                         .clip(RoundedCornerShape(9.dp))
@@ -854,16 +908,11 @@ private fun BottomSpaceDock(tree: Tree, spaces: List<String?>, activeCount: Int,
                         .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(name ?: "Active", Modifier.weight(1f),
+                        Text(name, Modifier.weight(1f),
                             color = if (selectedHere) Paper else if (state != ActivityState.Quiet) Body else Muted,
                             fontWeight = if (selectedHere) FontWeight.SemiBold else FontWeight.Medium,
                             fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (name == null) {
-                            Text(activeCount.toString(), color = if (selectedHere) Paper else Muted,
-                                fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                        } else if (state != ActivityState.Quiet) {
-                            RailGlyph(state)
-                        }
+                        if (state != ActivityState.Quiet) RailGlyph(state)
                     }
                 }
                 repeat(4 - rowItems.size) { Spacer(Modifier.weight(1f)) }

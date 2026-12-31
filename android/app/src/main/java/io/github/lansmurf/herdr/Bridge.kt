@@ -91,7 +91,7 @@ data class Peer(
     }
 }
 
-data class SpaceInfo(val id: String, val name: String, val folder: String = "", val machine: String = "")
+data class SpaceInfo(val id: String, val name: String, val folder: String = "", val machine: String = "", val active: Boolean = false)
 
 data class Tree(val host: String, val online: Boolean, val offlineReason: String, val at: String,
                 val waiting: List<Question>, val spaces: List<String>, val peers: List<Peer>,
@@ -144,16 +144,17 @@ internal fun JSONObject.tree(host: String): Tree {
             id = it.optString("id").ifBlank { name },
             name = name,
             folder = it.optString("folder"),
-            machine = it.optString("machine")
+            machine = it.optString("machine"),
+            active = it.optBoolean("active", false)
         )
     }.orEmpty()
     return Tree(
         optString("host").ifBlank { host },
         optBoolean("online", true), optString("offline_reason"), optString("at"),
         questions(),
-        spaceInfos.map { it.name },
+        spaceInfos.map { it.name }.distinct(),
         optJSONArray("peers")?.objects { it.peer() }.orEmpty(),
-        spaceInfos,
+        spaceInfos.distinctBy { it.name },
         strings("hc_machines")
     )
 }
