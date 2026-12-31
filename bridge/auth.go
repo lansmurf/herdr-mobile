@@ -20,6 +20,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/tmc/go-iroh/key"
 )
 
 type identity struct {
@@ -28,6 +30,8 @@ type identity struct {
 	Token      string
 	CertSHA256 string
 	TLSCert    tls.Certificate
+	IrohKey    key.SecretKey
+	IrohID     string
 	ConfigDir  string
 }
 
@@ -177,6 +181,33 @@ func loadOrCreateCert(dir, host string) (tls.Certificate, string, error) {
 	return cert, hex.EncodeToString(sum[:]), nil
 }
 
+func loadOrCreateIrohKey(path string) (key.SecretKey, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if len(raw) == key.SeedSize {
+			if sk, err := key.SecretKeyFromSlice(raw); err == nil {
+				return sk, nil
+			}
+		}
+		if s := strings.TrimSpace(string(raw)); s != "" {
+			if sk, err := key.ParseSecretKey(s); err == nil {
+				return sk, nil
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return key.SecretKey{}, err
+	}
+	sk, err := key.GenerateSecretKey()
+	if err != nil {
+		return key.SecretKey{}, err
+	}
+	b := sk.Bytes()
+	if err := os.WriteFile(path, []byte(hex.EncodeToString(b[:])+"\n"), 0600); err != nil {
+		return key.SecretKey{}, err
+	}
+	return sk, nil
+}
+
 func loadIdentity(home, nameOverride string) (*identity, error) {
 	dir := configDir(home)
 	machineID, err := loadOrCreateSecret(filepath.Join(dir, "machine-id"), 8)
@@ -192,12 +223,18 @@ func loadIdentity(home, nameOverride string) (*identity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tls cert: %w", err)
 	}
+	irohKey, err := loadOrCreateIrohKey(filepath.Join(dir, "iroh.key"))
+	if err != nil {
+		return nil, fmt.Errorf("iroh key: %w", err)
+	}
 	return &identity{
 		MachineID:  machineID,
 		Name:       name,
 		Token:      token,
 		CertSHA256: pin,
 		TLSCert:    cert,
+		IrohKey:    irohKey,
+		IrohID:     irohKey.Public().EndpointID().String(),
 		ConfigDir:  dir,
 	}, nil
 }

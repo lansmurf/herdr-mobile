@@ -75,6 +75,11 @@ class ReplyWatchService : Service() {
     private val manager by lazy { getSystemService(NotificationManager::class.java)!! }
     private var watch: Job? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        IrohTransport.init(applicationContext)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

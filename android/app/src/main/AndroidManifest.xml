@@ -10,7 +10,7 @@
 
     <application android:label="Herdr" android:icon="@mipmap/ic_launcher"
         android:allowBackup="false" android:dataExtractionRules="@xml/backup"
-        android:usesCleartextTraffic="false" android:theme="@style/AppTheme">
+        android:networkSecurityConfig="@xml/network_security_config" android:theme="@style/AppTheme">
         <provider android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/updates"/>

@@ -408,7 +408,14 @@ func (m *mac) post(w http.ResponseWriter, r *http.Request) {
 }
 func (m *mac) api(mux *http.ServeMux) {
 	for _, prefix := range []string{"/", "/api/"} {
-		mux.HandleFunc("GET "+prefix+"health", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "ctx": m.db != nil}) })
+		mux.HandleFunc("GET "+prefix+"health", func(w http.ResponseWriter, r *http.Request) {
+			irohOn := m.iroh != nil && *m.iroh
+			irohID := ""
+			if irohOn && m.id != nil {
+				irohID = m.id.IrohID
+			}
+			reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "iroh": irohOn, "iroh_id": irohID, "ctx": m.db != nil})
+		})
 		mux.HandleFunc("GET "+prefix+"spaces", func(w http.ResponseWriter, r *http.Request) { data, err := m.spaces(r.Context()); result(w, data, err) })
 		mux.HandleFunc("GET "+prefix+"transcript", func(w http.ResponseWriter, r *http.Request) {
 			a := strings.TrimSpace(r.URL.Query().Get("terminal"))

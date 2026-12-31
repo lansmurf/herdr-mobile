@@ -1,7 +1,7 @@
 plugins {
     id("com.android.application") version "8.9.2"
-    id("org.jetbrains.kotlin.android") version "2.1.20"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.1.20"
+    id("org.jetbrains.kotlin.android") version "2.2.21"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.2.21"
 }
 
 val releaseStorePath = System.getenv("HERDR_KEYSTORE_PATH")
@@ -20,9 +20,12 @@ android {
         applicationId = "io.github.lansmurf.herdr"
         minSdk = 34
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.4.1"
+        versionCode = 3
+        versionName = "0.5.0"
         buildConfigField("String", "RELEASES_REPO", "\"lansmurf/herdr-mobile\"")
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
     signingConfigs {
         if (hasReleaseSigning) {
@@ -46,7 +49,12 @@ android {
         compose = true
         buildConfig = true
     }
-    packaging { dex { useLegacyPackaging = true } }
+    packaging {
+        dex { useLegacyPackaging = true }
+        resources {
+            excludes += listOf("darwin-*/**", "win32-*/**", "linux-*/**")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -61,6 +69,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("computer.iroh:iroh-android:2.0.0")
     implementation("org.commonmark:commonmark:0.24.0")
     implementation("org.commonmark:commonmark-ext-gfm-tables:0.24.0")
     implementation("androidx.camera:camera-camera2:1.4.2")

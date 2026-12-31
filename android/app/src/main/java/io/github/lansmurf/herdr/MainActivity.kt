@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        IrohTransport.init(applicationContext)
         MachineStore.init(this)
         if (savedInstanceState == null) handleIntent(intent)
         val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)

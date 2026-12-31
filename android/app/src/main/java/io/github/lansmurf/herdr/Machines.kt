@@ -16,6 +16,9 @@ data class Machine(
     val certSha256: String = "",
     val fallbackId: String? = null
 ) {
+    val hasIroh: Boolean
+        get() = endpoints.any { IrohTransport.isIrohEndpoint(it) }
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
@@ -133,7 +136,7 @@ object MachineStore {
             val uri = Uri.parse(trimmed)
             val urls = uri.getQueryParameters("u")
                 .map { it.trim().trimEnd('/') }
-                .filter { it.startsWith("https://", ignoreCase = true) }
+                .filter { it.startsWith("https://", ignoreCase = true) || IrohTransport.isIrohEndpoint(it) }
                 .distinct()
             if (urls.isEmpty()) return null
             val id = uri.getQueryParameter("id")?.trim().orEmpty().ifBlank { UUID.randomUUID().toString().take(12) }
@@ -142,7 +145,7 @@ object MachineStore {
             val pin = uri.getQueryParameter("p")?.trim().orEmpty().lowercase()
             return Machine(id = id, name = name, endpoints = urls, token = token, certSha256 = pin)
         }
-        if (trimmed.startsWith("https://", ignoreCase = true)) {
+        if (trimmed.startsWith("https://", ignoreCase = true) || IrohTransport.isIrohEndpoint(trimmed)) {
             val clean = trimmed.trimEnd('/')
             return Machine(
                 id = UUID.randomUUID().toString().take(12),
@@ -155,6 +158,7 @@ object MachineStore {
     }
 
     private fun hostLabel(url: String): String {
+        IrohTransport.parseEndpointId(url)?.let { return "iroh-${it.take(8)}" }
         val host = Uri.parse(url).host.orEmpty()
         return host.substringBefore('.').ifBlank { "machine" }
     }

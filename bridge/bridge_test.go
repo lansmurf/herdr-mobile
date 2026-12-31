@@ -25,14 +25,17 @@ func TestIdentityAndCertPinStable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadIdentity 2: %v", err)
 	}
-	if id1.MachineID != id2.MachineID || id1.Token != id2.Token || id1.CertSHA256 != id2.CertSHA256 {
+	if id1.MachineID != id2.MachineID || id1.Token != id2.Token || id1.CertSHA256 != id2.CertSHA256 || id1.IrohID != id2.IrohID {
 		t.Fatalf("identity not stable across reloads")
 	}
 	if len(id1.CertSHA256) != 64 {
 		t.Fatalf("expected 64-char sha256 hex, got %d", len(id1.CertSHA256))
 	}
+	if len(id1.IrohID) != 64 {
+		t.Fatalf("expected 64-char iroh id hex, got %d", len(id1.IrohID))
+	}
 
-	uri := buildPairingURI(id1, []string{"https://192.168.1.10:8444", "https://studio.tail.ts.net:8443"})
+	uri := buildPairingURI(id1, []string{"https://192.168.1.10:8444", "iroh://" + id1.IrohID, "https://studio.tail.ts.net:8443"})
 	parsed, err := url.Parse(uri)
 	if err != nil {
 		t.Fatalf("parse uri: %v", err)
@@ -41,7 +44,7 @@ func TestIdentityAndCertPinStable(t *testing.T) {
 		t.Fatalf("unexpected scheme/host: %s", uri)
 	}
 	q := parsed.Query()
-	if q.Get("id") != id1.MachineID || q.Get("t") != id1.Token || q.Get("p") != id1.CertSHA256 || len(q["u"]) != 2 {
+	if q.Get("id") != id1.MachineID || q.Get("t") != id1.Token || q.Get("p") != id1.CertSHA256 || len(q["u"]) != 3 {
 		t.Fatalf("pairing query mismatch: %v", q)
 	}
 }

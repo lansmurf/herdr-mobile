@@ -6,8 +6,8 @@ Native Android client and lightweight Go bridge for [Herdr](https://herdr.dev) c
 
 - **Multi-machine native:** Link as many Macs or Linux boxes as you want and swap between them in one tap. Optionally assign a fallback machine (e.g. a devbox caching your laptop when it sleeps).
 - **Zero-config QR pairing:** Run `herdr-bridge pair` on any machine, scan the terminal QR code on Android, done.
-- **Direct QUIC (HTTP/3) + pinned TLS + Tailscale:** `herdr-bridge` listens on TLS 1.3 (HTTP/2) and HTTP/3 (QUIC) with a self-signed Ed25519 certificate pinned by SHA-256 in the QR code, plus Bearer token auth on every endpoint. Automatically detects LAN IPs, Tailscale Serve HTTPS, and optional zero-account Cloudflare QUIC quick tunnels (`--tunnel`).
-- **Full Herdr controls on mobile:** Spaces layouts (`Bottom`, `Left`, `Progressive`), live transcripts with GFM tables and flow diagrams, `+ New peer` (`Neon` / `Astra` / `Claude`), `/goal` badges, subagent & headless worker live tail peek, image/file uploads (`hc put`), and in-app signed updates from GitHub Releases.
+- **Zero-Tailscale P2P QUIC (`iroh`) + LAN + Tailscale:** `herdr-bridge` embeds a pure-Go Iroh P2P QUIC endpoint (`iroh://<endpoint-id>`) with automatic NAT hole-punching and E2E-encrypted relay fallback for 5G cellular CGNAT, plus direct LAN HTTP/3 + pinned ECDSA P-256 TLS, optional Tailscale Serve, and optional `--tunnel`. No VPN, no accounts, and no servers to host.
+- **Full Herdr controls on mobile:** Spaces layouts (`Bottom`, `Left`, `Progressive`), create/rename/close spaces (local or remote `hc` machines), live transcripts with GFM tables and flow diagrams, `+ New peer` (`Neon` / `Astra` / `Claude`), `/goal` badges, subagent & headless worker live tail peek, image/file uploads (`hc put`), and in-app signed updates from GitHub Releases.
 
 ## Quick Start
 

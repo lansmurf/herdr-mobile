@@ -182,7 +182,7 @@ fun LinkMachineScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Caption("Bridge URL")
-                        InputBox(manualUrl, { manualUrl = it; error = null }, "https://192.168.1.42:8444 or https://host.ts.net:8443", enabled = !busy)
+                        InputBox(manualUrl, { manualUrl = it; error = null }, "iroh://<endpoint-id> or https://192.168.1.42:8444", enabled = !busy)
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Caption("Bearer token (optional)")
@@ -210,7 +210,7 @@ fun LinkMachineScreen(
                         MachineStore.parsePairingUri(pairInput)
                     } else {
                         val url = manualUrl.trim().trimEnd('/')
-                        if (!url.startsWith("https://", ignoreCase = true)) null
+                        if (!url.startsWith("https://", ignoreCase = true) && !IrohTransport.isIrohEndpoint(url)) null
                         else Machine(
                             id = UUID.randomUUID().toString().take(12),
                             name = manualName.trim(),
@@ -219,8 +219,8 @@ fun LinkMachineScreen(
                         )
                     }
                     if (candidate == null) {
-                        error = if (!manualMode) "Paste a valid herdr://pair?... link or https:// URL"
-                        else "Enter an https:// bridge URL"
+                        error = if (!manualMode) "Paste a valid herdr://pair?... link, iroh:// ID, or https:// URL"
+                        else "Enter an iroh:// endpoint or https:// bridge URL"
                     } else {
                         verifyAndSave(candidate)
                     }
@@ -285,7 +285,8 @@ private fun QrScannerOverlay(onScanned: (String) -> Unit, onClose: () -> Unit) {
                         if (!handled) {
                             decodeQr(reader, proxy)?.let { text ->
                                 if (text.startsWith("herdr://pair", ignoreCase = true) ||
-                                    text.startsWith("https://", ignoreCase = true)) {
+                                    text.startsWith("https://", ignoreCase = true) ||
+                                    IrohTransport.isIrohEndpoint(text)) {
                                     handled = true
                                     ContextCompat.getMainExecutor(ctx).execute { onScanned(text) }
                                 }
@@ -375,7 +376,8 @@ fun MachinesSheet(
                     val fallbackName = m.fallbackId?.let { id -> machines.find { it.id == id }?.name }
                     val summary = buildList {
                         add(if (m.endpoints.size == 1) "1 endpoint" else "${m.endpoints.size} endpoints")
-                        if (m.certSha256.isNotEmpty()) add("pinned TLS")
+                        if (m.hasIroh) add("P2P QUIC")
+                        if (m.certSha256.isNotEmpty() && m.endpoints.any { it.startsWith("https://", ignoreCase = true) }) add("pinned TLS")
                         if (fallbackName != null) add("fallback: $fallbackName")
                     }.joinToString(" · ")
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))

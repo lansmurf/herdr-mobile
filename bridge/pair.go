@@ -79,11 +79,15 @@ func discoverEndpoints(ctx context.Context, id *identity, tlsPort, httpPort stri
 	for _, ip := range lanIPs() {
 		add("https://" + net.JoinHostPort(ip.String(), tlsPort))
 	}
-	// 2. Tailscale HTTPS endpoint (if Tailscale is installed & running).
+	// 2. Zero-Tailscale Iroh P2P QUIC endpoint.
+	if id.IrohID != "" {
+		add("iroh://" + id.IrohID)
+	}
+	// 3. Tailscale HTTPS endpoint (if Tailscale is installed & running).
 	if ts := detectTailscaleHTTPS(ctx, httpPort); ts != "" {
 		add(ts)
 	}
-	// 3. Active Cloudflare QUIC quick tunnel (if `herdr-bridge serve --tunnel` is running).
+	// 4. Active Cloudflare QUIC quick tunnel (if `herdr-bridge serve --tunnel` is running).
 	if raw, err := os.ReadFile(filepath.Join(id.ConfigDir, "tunnel-url")); err == nil {
 		add(string(raw))
 	}
@@ -122,6 +126,9 @@ func runPair(ctx context.Context, home, nameOverride, tlsPort, httpPort string, 
 	}
 	fmt.Printf("Machine:   %s (%s)\n", id.Name, id.MachineID)
 	fmt.Printf("Cert pin:  %s\n", id.CertSHA256[:16]+"...")
+	if id.IrohID != "" {
+		fmt.Printf("Iroh ID:   %s\n", id.IrohID)
+	}
 	fmt.Println("Endpoints:")
 	for i, ep := range endpoints {
 		fmt.Printf("  %d. %s\n", i+1, ep)
@@ -142,6 +149,7 @@ func runStatus(ctx context.Context, home, nameOverride, tlsPort, httpPort string
 	fmt.Printf("Machine:   %s (%s)\n", id.Name, id.MachineID)
 	fmt.Printf("Config:    %s\n", id.ConfigDir)
 	fmt.Printf("Cert pin:  %s\n", id.CertSHA256)
+	fmt.Printf("Iroh ID:   %s\n", id.IrohID)
 	fmt.Printf("ctx DB:    %v\n", ctxErr == nil)
 	fmt.Printf("Endpoints: %s\n", strings.Join(endpoints, ", "))
 	return nil

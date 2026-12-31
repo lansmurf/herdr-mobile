@@ -23,19 +23,31 @@ internal sealed interface Event {
 
 private fun Context.networks() = callbackFlow<Network?> {
     val manager = requireNotNull(getSystemService(ConnectivityManager::class.java))
+    var last: Network? = manager.activeNetwork
     val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { trySend(network) }
+        override fun onAvailable(network: Network) {
+            if (last != null && last != network) IrohTransport.onNetworkChanged()
+            last = network
+            trySend(network)
+        }
     }
     manager.registerDefaultNetworkCallback(callback)
-    trySend(manager.activeNetwork)
+    trySend(last)
     awaitClose { manager.unregisterNetworkCallback(callback) }
 }.distinctUntilChanged()
 
 private fun stream(target: Bridge.Target, terminal: String?, fastConnect: Boolean) = callbackFlow<Event> {
-    val url = target.endpoint + "/api/events" + if (terminal == null) "" else "?terminal=" + URLEncoder.encode(terminal, "UTF-8")
+    val pathAndQuery = "/api/events" + if (terminal == null) "" else "?terminal=" + URLEncoder.encode(terminal, "UTF-8")
+    val url = IrohTransport.httpUrl(target.endpoint, pathAndQuery)
+    val isIroh = IrohTransport.isIrohEndpoint(target.endpoint)
     val client = Bridge.clientFor(
+        endpoint = target.endpoint,
         certSha256 = target.machine.certSha256,
-        connectTimeoutMs = if (fastConnect) 2000L else 5000L,
+        connectTimeoutMs = when {
+            isIroh -> 15000L
+            fastConnect -> 2000L
+            else -> 5000L
+        },
         readTimeoutMs = 0L,
         callTimeoutMs = 0L
     )

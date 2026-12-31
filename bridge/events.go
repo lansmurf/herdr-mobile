@@ -215,6 +215,7 @@ type snapshot struct {
 type mac struct {
 	*local
 	id            *identity
+	iroh          *bool
 	home, hc, app string
 	hub           hub
 	mu            sync.RWMutex

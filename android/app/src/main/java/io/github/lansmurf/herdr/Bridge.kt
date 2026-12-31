@@ -108,7 +108,15 @@ data class Turn(val target: String, val ref: String, val revision: String, val i
         .put("context_ref", ref).put("question_rev", revision)
 }
 
-data class ProbeResult(val endpoint: String, val machineId: String, val host: String, val quic: Boolean, val hasCtx: Boolean)
+data class ProbeResult(
+    val endpoint: String,
+    val machineId: String,
+    val host: String,
+    val quic: Boolean,
+    val hasCtx: Boolean,
+    val iroh: Boolean = false,
+    val irohId: String = ""
+)
 
 private fun <T> JSONArray.objects(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
 private fun JSONObject.strings(key: String) = optJSONArray(key)?.let { List(it.length(), it::getString) }.orEmpty()
@@ -204,6 +212,14 @@ object Bridge {
 
     private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
 
+    internal fun clientFor(endpoint: String, certSha256: String, connectTimeoutMs: Long = 2500L,
+                           readTimeoutMs: Long = 30000L, callTimeoutMs: Long = 75000L): OkHttpClient {
+        IrohTransport.parseEndpointId(endpoint)?.let { id ->
+            return IrohTransport.clientFor(id, connectTimeoutMs, readTimeoutMs, callTimeoutMs)
+        }
+        return clientFor(certSha256, connectTimeoutMs, readTimeoutMs, callTimeoutMs)
+    }
+
     internal fun clientFor(certSha256: String, connectTimeoutMs: Long = 2500L, readTimeoutMs: Long = 30000L,
                            callTimeoutMs: Long = 75000L): OkHttpClient {
         val pin = certSha256.trim().lowercase()
@@ -254,8 +270,15 @@ object Bridge {
         val errors = mutableListOf<String>()
         for (ep in machine.endpoints) {
             try {
-                val client = clientFor(machine.certSha256, connectTimeoutMs = 4000L, readTimeoutMs = 8000L, callTimeoutMs = 12000L)
-                val reqBuilder = Request.Builder().url("$ep/api/health")
+                val isIroh = IrohTransport.isIrohEndpoint(ep)
+                val client = clientFor(
+                    endpoint = ep,
+                    certSha256 = machine.certSha256,
+                    connectTimeoutMs = if (isIroh) 15000L else 4000L,
+                    readTimeoutMs = if (isIroh) 15000L else 8000L,
+                    callTimeoutMs = if (isIroh) 25000L else 12000L
+                )
+                val reqBuilder = Request.Builder().url(IrohTransport.httpUrl(ep, "/api/health"))
                 if (machine.token.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${machine.token}")
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
@@ -268,7 +291,9 @@ object Bridge {
                         machineId = json.optString("machine_id"),
                         host = json.optString("host"),
                         quic = json.optBoolean("quic", false),
-                        hasCtx = json.optBoolean("ctx", false)
+                        hasCtx = json.optBoolean("ctx", false),
+                        iroh = json.optBoolean("iroh", false),
+                        irohId = json.optString("iroh_id")
                     )
                 }
             } catch (e: Rejected) {
@@ -288,15 +313,21 @@ object Bridge {
 
         val errors = mutableListOf<String>()
         for ((idx, target) in targets.withIndex()) {
-            val reqBuilder = Request.Builder().url("${target.endpoint}/api/$path").apply(configure)
+            val reqBuilder = Request.Builder().url(IrohTransport.httpUrl(target.endpoint, "/api/$path")).apply(configure)
             if (target.machine.token.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer ${target.machine.token}")
             }
             val req = reqBuilder.build()
             var transmitted = false
+            val isIroh = IrohTransport.isIrohEndpoint(target.endpoint)
             val baseClient = clientFor(
-                target.machine.certSha256,
-                connectTimeoutMs = if (idx == 0 && targets.size > 1) 2000L else 5000L
+                endpoint = target.endpoint,
+                certSha256 = target.machine.certSha256,
+                connectTimeoutMs = when {
+                    isIroh -> 15000L
+                    idx == 0 && targets.size > 1 -> 2000L
+                    else -> 5000L
+                }
             )
             val route = if (req.method == "GET") baseClient else baseClient.newBuilder().addNetworkInterceptor {
                 transmitted = true

@@ -87,6 +87,8 @@ Common flags (serve):
   --listen :8444                 Direct TLS 1.3 (HTTP/2) + HTTP/3 (QUIC) address
   --http-listen 127.0.0.1:8445   Loopback HTTP address for Tailscale Serve / reverse proxy
   --name <host>                  Display name for this machine (default: hostname)
+  --no-iroh                      Disable Iroh P2P QUIC transport
+  --iroh-relay <url>             Optional custom Iroh relay URL
   --tunnel                       Start a zero-account Cloudflare QUIC tunnel (cloudflared)
   --no-auth                      Disable Bearer token auth (not recommended)
   --proxy-upstream <url>         Optional failover cache/proxy mode for another bridge
@@ -130,6 +132,8 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 	httpAddr := fs.String("http-listen", first(os.Getenv("HERDR_HTTP_LISTEN"), "127.0.0.1:8445"), "loopback HTTP listen address")
 	name := fs.String("name", "", "display name for this machine")
 	noAuth := fs.Bool("no-auth", false, "disable Bearer token authentication")
+	noIroh := fs.Bool("no-iroh", false, "disable Iroh P2P QUIC transport")
+	irohRelay := fs.String("iroh-relay", strings.TrimSpace(os.Getenv("HERDR_IROH_RELAY")), "optional custom Iroh relay URL")
 	tunnel := fs.Bool("tunnel", false, "auto-start cloudflared QUIC quick tunnel")
 	proxyUpstream := fs.String("proxy-upstream", strings.TrimSpace(os.Getenv("HERDR_PROXY_UPSTREAM")), "upstream bridge URL for failover cache/proxy mode")
 	proxyToken := fs.String("proxy-token", strings.TrimSpace(os.Getenv("HERDR_PROXY_TOKEN")), "Bearer token for upstream bridge")
@@ -159,6 +163,7 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 	}
 	mux := http.NewServeMux()
 
+	var irohEnabled bool
 	if *proxyUpstream != "" {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.ResponseHeaderTimeout = 20 * time.Second
@@ -186,6 +191,7 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 		p := &proxyBridge{
 			local:     l,
 			id:        id,
+			iroh:      &irohEnabled,
 			upstream:  strings.TrimRight(*proxyUpstream, "/"),
 			token:     *proxyToken,
 			cacheFile: filepath.Join(dataDir, "spaces-cache.json"),
@@ -199,6 +205,7 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 		m := &mac{
 			local:   l,
 			id:      id,
+			iroh:    &irohEnabled,
 			home:    home,
 			hc:      hc,
 			app:     app,
@@ -216,9 +223,24 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 		go startCloudflared(ctx, *httpAddr, id.ConfigDir)
 	}
 
-	log.Printf("herdr-bridge ready · machine=%s (%s) · auth=%v · ctx=%v · pin=%s",
-		id.Name, id.MachineID, !*noAuth, db != nil, id.CertSHA256[:16]+"...")
-
 	handler := bearerAuth(id.Token, !*noAuth, mux)
+
+	if !*noIroh {
+		closeIroh, err := startIroh(ctx, id.IrohKey, *irohRelay, handler)
+		if err != nil {
+			log.Printf("iroh disabled (%v); continuing with direct HTTPS/QUIC", err)
+		} else {
+			irohEnabled = true
+			defer closeIroh()
+		}
+	}
+
+	irohStatus := "disabled"
+	if irohEnabled {
+		irohStatus = id.IrohID[:16] + "..."
+	}
+	log.Printf("herdr-bridge ready · machine=%s (%s) · auth=%v · ctx=%v · pin=%s · iroh=%s",
+		id.Name, id.MachineID, !*noAuth, db != nil, id.CertSHA256[:16]+"...", irohStatus)
+
 	return serveDual(ctx, *tlsAddr, *httpAddr, id.TLSCert, handler)
 }

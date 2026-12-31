@@ -21,6 +21,7 @@ import (
 type proxyBridge struct {
 	*local
 	id        *identity
+	iroh      *bool
 	upstream  string
 	token     string
 	cacheFile string
@@ -173,12 +174,19 @@ func (p *proxyBridge) proxy(w http.ResponseWriter, r *http.Request) {
 func (p *proxyBridge) api(m *http.ServeMux) {
 	for _, prefix := range []string{"/", "/api/"} {
 		m.HandleFunc("GET "+prefix+"health", func(w http.ResponseWriter, r *http.Request) {
+			irohOn := p.iroh != nil && *p.iroh
+			irohID := ""
+			if irohOn && p.id != nil {
+				irohID = p.id.IrohID
+			}
 			reply(w, 200, object{
 				"ok":         true,
 				"machine_id": p.id.MachineID,
 				"host":       p.id.Name,
 				"mode":       "proxy",
 				"quic":       true,
+				"iroh":       irohOn,
+				"iroh_id":    irohID,
 				"ctx":        p.db != nil,
 			})
 		})
