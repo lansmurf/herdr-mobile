@@ -1,0 +1,414 @@
+package io.github.lansmurf.herdr
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+fun date(value: String): String = try {
+    OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault())
+        .format(DateTimeFormatter.ofPattern("MMM d · HH:mm"))
+} catch (_: java.time.format.DateTimeParseException) { value }
+
+data class Binding(val label: String, val todo: String = "", val question: String = "",
+                   val doc: String = "", val revision: String = "", val terminal: String = "") {
+    val ref get() = if (question.isNotEmpty()) "todo=$todo&question_id=$question" else doc
+    val key get() = doc.ifBlank { question }
+}
+
+data class Question(val binding: Binding, val area: String, val owner: String, val critical: Boolean,
+                    val body: String, val recommendation: String, val docs: List<String>)
+data class Doc(val name: String, val id: String, val at: String, val body: String = "") {
+    val title get() = name.removeSuffix("-design").replace('-', ' ').replaceFirstChar { it.uppercase() }
+}
+enum class ActivityState(val label: String) {
+    Blocked("Blocked"), Asks("Asks you"), Working("Working"), Waiting("Waiting"), Quiet("")
+}
+
+data class Helper(
+    val address: String,
+    val name: String,
+    val app: String,
+    val status: String,
+    val host: String,
+    val title: String,
+    val kind: String
+) {
+    val activity = when (status) {
+        "blocked" -> ActivityState.Blocked
+        "working" -> ActivityState.Working
+        "waiting" -> ActivityState.Waiting
+        else -> ActivityState.Quiet
+    }
+}
+
+data class Peer(
+    val space: String, val name: String, val terminal: String, val app: String,
+    val status: String, val pinned: Boolean, val turn: Long, val seen: Long, val asks: Boolean,
+    val statusMs: Long, val title: String, val preview: String,
+    val focus: String = "", val summary: String = "", val lastPrompt: String = "",
+    val helpers: Int = 0, val waitingCount: Int = 0, val waitingTitles: List<String> = emptyList(),
+    val goal: Boolean = false
+) {
+    val activity = when (status) {
+        "blocked" -> ActivityState.Blocked
+        "working" -> ActivityState.Working
+        "waiting" -> ActivityState.Waiting
+        "done", "idle" -> if (asks) ActivityState.Asks else ActivityState.Quiet
+        else -> ActivityState.Quiet
+    }
+    val running get() = activity == ActivityState.Working || activity == ActivityState.Waiting
+    val priority get() = when (activity) {
+        ActivityState.Blocked, ActivityState.Asks -> 0
+        ActivityState.Working -> 1
+        ActivityState.Waiting -> 2
+        ActivityState.Quiet -> 3
+    }
+}
+
+data class Tree(val host: String, val online: Boolean, val offlineReason: String, val at: String,
+                val waiting: List<Question>, val spaces: List<String>, val peers: List<Peer>) {
+    fun peer(terminal: String) = peers.find { it.terminal == terminal }
+}
+data class Entry(val id: String, val role: String, val text: String, val tools: List<String>, val at: String)
+data class Transcript(val turn: Long, val messages: List<Entry>,
+                      val waiting: List<Question>, val docs: List<String>,
+                      val goal: Boolean = false, val helpers: List<Helper> = emptyList())
+data class Turn(val target: String, val ref: String, val revision: String, val id: String = UUID.randomUUID().toString()) {
+    fun envelope() = JSONObject().put("turn_id", id).put("target", target)
+        .put("context_ref", ref).put("question_rev", revision)
+}
+
+data class ProbeResult(val endpoint: String, val machineId: String, val host: String, val quic: Boolean, val hasCtx: Boolean)
+
+private fun <T> JSONArray.objects(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
+private fun JSONObject.strings(key: String) = optJSONArray(key)?.let { List(it.length(), it::getString) }.orEmpty()
+private fun JSONObject.questions() = optJSONArray("waiting")?.objects {
+    val binding = Binding(it.optString("title"), it.optString("todo"), it.optString("question_id"),
+        revision = it.optString("updated_at"), terminal = it.optString("terminal"))
+    Question(binding, it.optString("saga"), it.optString("owner"), it.optString("priority") == "critical",
+        it.optString("question"), it.optString("recommendation"), it.strings("linked_docs"))
+}.orEmpty()
+
+private fun JSONObject.peer() = Peer(
+    getString("space"), getString("name"), getString("terminal"), optString("app"),
+    optString("status", "idle"), optBoolean("pinned", false), optLong("turn", 0L), optLong("seen", 0L),
+    optBoolean("asks", false), optLong("status_ms", 0L), optString("title"), optString("preview"),
+    optString("focus"), optString("summary"), optString("last_prompt"),
+    optInt("helper_count"), optInt("waiting_count"),
+    optJSONArray("waiting_titles")?.let { arr -> List(arr.length(), arr::getString) }.orEmpty(),
+    optBoolean("goal", false)
+)
+
+internal fun JSONObject.tree(host: String) = Tree(
+    optString("host").ifBlank { host },
+    optBoolean("online", true), optString("offline_reason"), optString("at"),
+    questions(),
+    optJSONArray("spaces")?.objects { it.getString("name") }.orEmpty(),
+    optJSONArray("peers")?.objects { it.peer() }.orEmpty()
+)
+
+internal fun JSONObject.transcript(terminal: String): Transcript {
+    check(getString("terminal") == terminal) { "Transcript belongs to another tab" }
+    val helpers = optJSONArray("helpers")?.objects {
+        Helper(
+            it.optString("address"), it.optString("name"), it.optString("app"),
+            it.optString("status"), it.optString("host"), it.optString("title"),
+            it.optString("kind")
+        )
+    }.orEmpty()
+    return Transcript(
+        optLong("turn", 0L),
+        optJSONArray("messages")?.objects {
+            Entry(it.getString("id"), it.getString("role"), it.optString("text"), it.strings("tools"), it.optString("at"))
+        }.orEmpty(),
+        questions(),
+        strings("docs"),
+        optBoolean("goal", false),
+        helpers
+    )
+}
+
+internal fun JSONObject.buildInfo(): BuildInfo {
+    check(optBoolean("exists", true)) { "No build available" }
+    return BuildInfo(
+        sha = getString("sha256"),
+        size = getLong("size_bytes"),
+        code = getLong("version_code"),
+        name = getString("version_name"),
+        url = optString("url").ifBlank {
+            "https://github.com/${BuildConfig.RELEASES_REPO}/releases/latest/download/herdr-android.apk"
+        }
+    )
+}
+
+private fun certSha256Hex(cert: X509Certificate): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
+private fun defaultTrustManager(): X509TrustManager {
+    val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+    factory.init(null as KeyStore?)
+    return factory.trustManagers.filterIsInstance<X509TrustManager>().first()
+}
+
+object Bridge {
+    val publicClient: OkHttpClient = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(true)
+        .callTimeout(75, TimeUnit.SECONDS)
+        .build()
+
+    private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
+
+    internal fun clientFor(certSha256: String, connectTimeoutMs: Long = 2500L, readTimeoutMs: Long = 30000L,
+                           callTimeoutMs: Long = 75000L): OkHttpClient {
+        val pin = certSha256.trim().lowercase()
+        val base = if (pin.isEmpty()) {
+            publicClient
+        } else {
+            pinnedClients.computeIfAbsent(pin) { wantPin ->
+                val systemTm = defaultTrustManager()
+                val tm = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
+                        systemTm.checkClientTrusted(chain, authType)
+                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                        val leaf = chain.firstOrNull() ?: throw CertificateException("Empty server certificate chain")
+                        if (certSha256Hex(leaf) == wantPin) return
+                        systemTm.checkServerTrusted(chain, authType)
+                    }
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = systemTm.acceptedIssuers
+                }
+                val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
+                val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                val verifier = HostnameVerifier { hostname, session ->
+                    val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
+                    if (leaf != null && certSha256Hex(leaf) == wantPin) true
+                    else defaultVerifier.verify(hostname, session)
+                }
+                OkHttpClient.Builder()
+                    .sslSocketFactory(ssl.socketFactory, tm)
+                    .hostnameVerifier(verifier)
+                    .retryOnConnectionFailure(false)
+                    .followRedirects(false)
+                    .build()
+            }
+        }
+        return base.newBuilder()
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .build()
+    }
+
+    internal data class Target(val machine: Machine, val endpoint: String)
+
+    internal fun targetsFor(primary: Machine? = MachineStore.active): List<Target> =
+        MachineStore.routeChain(primary).flatMap { m -> m.endpoints.map { ep -> Target(m, ep) } }
+
+    suspend fun probe(machine: Machine): ProbeResult = withContext(Dispatchers.IO) {
+        val errors = mutableListOf<String>()
+        for (ep in machine.endpoints) {
+            try {
+                val client = clientFor(machine.certSha256, connectTimeoutMs = 4000L, readTimeoutMs = 8000L, callTimeoutMs = 12000L)
+                val reqBuilder = Request.Builder().url("$ep/api/health")
+                if (machine.token.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${machine.token}")
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.code == 401) throw Rejected("Unauthorized · check pairing token")
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val json = JSONObject(raw)
+                    if (!json.optBoolean("ok", false)) throw Rejected(json.optString("error", "Bridge health failed"))
+                    return@withContext ProbeResult(
+                        endpoint = ep,
+                        machineId = json.optString("machine_id"),
+                        host = json.optString("host"),
+                        quic = json.optBoolean("quic", false),
+                        hasCtx = json.optBoolean("ctx", false)
+                    )
+                }
+            } catch (e: Rejected) {
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
+                errors.add("$ep · ${e.message}")
+            }
+        }
+        throw IOException(errors.joinToString(" | ").ifBlank { "No endpoints configured" })
+    }
+
+    private suspend fun <T> request(path: String, configure: Request.Builder.() -> Unit = {},
+                                    read: (JSONObject, String) -> T): T = withContext(Dispatchers.IO) {
+        val targets = targetsFor()
+        if (targets.isEmpty()) throw IOException("No linked machine")
+
+        val errors = mutableListOf<String>()
+        for ((idx, target) in targets.withIndex()) {
+            val reqBuilder = Request.Builder().url("${target.endpoint}/api/$path").apply(configure)
+            if (target.machine.token.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer ${target.machine.token}")
+            }
+            val req = reqBuilder.build()
+            var transmitted = false
+            val baseClient = clientFor(
+                target.machine.certSha256,
+                connectTimeoutMs = if (idx == 0 && targets.size > 1) 2000L else 5000L
+            )
+            val route = if (req.method == "GET") baseClient else baseClient.newBuilder().addNetworkInterceptor {
+                transmitted = true
+                it.proceed(it.request())
+            }.build()
+            try {
+                return@withContext execute(route, req, path, target.machine.name, read)
+            } catch (e: IOException) {
+                ensureActive()
+                if (transmitted || e is Rejected) throw e
+                errors.add("${target.machine.name} · ${e.message}")
+            }
+        }
+        throw IOException(errors.joinToString(" · "))
+    }
+
+    private class Rejected(message: String) : IOException(message)
+
+    private fun <T> execute(client: OkHttpClient, req: Request, path: String, host: String,
+                            read: (JSONObject, String) -> T): T =
+        client.newCall(req).execute().use {
+            val raw = requireNotNull(it.body).string()
+            if (!it.isSuccessful) {
+                val reason = try { JSONObject(raw).optString("error") } catch (_: org.json.JSONException) { "" }
+                val message = "${path.substringBefore('?')} · HTTP ${it.code} $reason".trim()
+                if (it.code in 502..504) throw IOException(message)
+                throw Rejected(message)
+            }
+            val json = JSONObject(raw)
+            if (req.method == "POST" && !json.optBoolean("ok", true)) {
+                throw Rejected(json.optString("error", "Bridge rejected $path"))
+            }
+            read(json, host)
+        }
+
+    suspend fun spaces() = request("spaces") { root, host -> root.tree(host) }
+
+    suspend fun seen(terminal: String, turn: Long) {
+        val body = JSONObject().put("terminal", terminal).put("turn", turn)
+        request("seen", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { _, _ -> Unit }
+    }
+
+    suspend fun transcript(terminal: String) =
+        request("transcript?terminal=" + URLEncoder.encode(terminal, "UTF-8") + "&limit=60") { root, _ ->
+            root.transcript(terminal)
+        }
+
+    suspend fun tail(terminal: String): String =
+        request("tail?terminal=" + URLEncoder.encode(terminal, "UTF-8")) { root, _ ->
+            root.optString("tail")
+        }
+
+    suspend fun deskSignals() = request("waiting") { data, _ ->
+        data.optJSONArray("desk_signals")?.objects { it.optString("doc").ifBlank { it.optString("question_id") } }?.toSet().orEmpty()
+    }
+
+    suspend fun docs() = request("docs") { data, _ ->
+        data.optJSONArray("docs")?.objects { Doc(it.getString("name"), it.getString("id"), it.getString("at")) }.orEmpty()
+    }
+
+    suspend fun doc(name: String) = request("doc?name=" + URLEncoder.encode(name, "UTF-8")) { it, _ ->
+        Doc(it.getString("name"), it.getString("id"), it.getString("at"), it.getString("body"))
+    }
+
+    suspend fun desk(binding: Binding, reason: String) {
+        val body = JSONObject().put("todo", binding.todo).put("question_id", binding.question)
+            .put("doc", binding.doc).put("terminal", binding.terminal).put("reason", reason)
+        request("desk-signal", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { _, _ -> Unit }
+    }
+
+    suspend fun sendText(message: Message): JSONObject {
+        val turn = message.turn
+        return request("send", {
+            val note = if (turn.ref.isEmpty()) "" else "${turn.ref} rev=${turn.revision}"
+            val body = JSONObject().put("terminal", turn.target).put("turn_id", turn.id)
+                .put("text", if (note.isEmpty()) message.text else "$note\n\n${message.text}")
+            post(body.toString().toRequestBody("application/json".toMediaType()))
+        }) { it, _ ->
+            check(it.getString("turn_id") == turn.id && it.getString("terminal") == turn.target &&
+                it.getString("mode") == "text") { "Send receipt does not match this turn" }
+            it
+        }
+    }
+
+    suspend fun sendFile(turn: Turn, caption: String, attachment: Attachment): JSONObject {
+        val note = if (turn.ref.isEmpty()) "" else "${turn.ref} rev=${turn.revision}"
+        val fullCaption = listOf(note, caption.trim()).filter(String::isNotBlank).joinToString("\n\n")
+        return request("upload", {
+            val mediaType = attachment.mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+            val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("terminal", turn.target)
+                .addFormDataPart("turn_id", turn.id)
+                .addFormDataPart("text", fullCaption)
+                .addFormDataPart("file", attachment.name, attachment.file.asRequestBody(mediaType))
+                .build()
+            post(body)
+        }) { it, _ ->
+            check(it.getString("turn_id") == turn.id && it.getString("terminal") == turn.target &&
+                it.getString("mode") == "file") { "Upload receipt does not match this turn" }
+            it
+        }
+    }
+
+    suspend fun createPeer(space: String, name: String, agent: String, prompt: String,
+                           turnId: String = UUID.randomUUID().toString()): Peer {
+        val body = JSONObject()
+            .put("turn_id", turnId)
+            .put("space", space)
+            .put("name", name.trim())
+            .put("agent", agent)
+            .put("prompt", prompt.trim())
+        return request("peers", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { it, _ ->
+            val terminal = it.getString("terminal")
+            val sp = it.optString("space", space)
+            val peerName = it.optString("name", name.ifBlank { agent })
+            val app = it.optString("app", "antigravity")
+            val status = if (prompt.isNotBlank()) "working" else "idle"
+            Peer(sp, peerName, terminal, app, status, false, 0L, 0L, false,
+                System.currentTimeMillis(), "", prompt.trim())
+        }
+    }
+
+    suspend fun apk(): BuildInfo = withContext(Dispatchers.IO) {
+        val manifestUrl = "https://github.com/${BuildConfig.RELEASES_REPO}/releases/latest/download/apk-info.json"
+        val req = Request.Builder().url(manifestUrl).header("Accept", "application/json").build()
+        publicClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("Releases · HTTP ${resp.code}")
+            val raw = requireNotNull(resp.body).string()
+            JSONObject(raw).buildInfo()
+        }
+    }
+}

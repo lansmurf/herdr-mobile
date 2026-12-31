@@ -1,0 +1,22 @@
+# Build outputs
+dist/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.pem
+*.key
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/*.log
+android/shots/
+
+# OS / editor
+.DS_Store
+*.swp
