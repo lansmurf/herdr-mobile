@@ -85,27 +85,29 @@ class ShareActivity : ComponentActivity() {
         }
     }
 
-    private fun copySharedUri(uri: Uri): Attachment? = try {
-        val mime = contentResolver.getType(uri) ?: "image/jpeg"
-        var name = "shared.jpg"
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val n = c.getString(0)
-                if (!n.isNullOrBlank()) name = n
+    private fun copySharedUri(uri: Uri): Attachment? {
+        return try {
+            val mime = contentResolver.getType(uri) ?: "image/jpeg"
+            var name = "shared.jpg"
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val n = c.getString(0)
+                    if (!n.isNullOrBlank()) name = n
+                }
             }
+            val ext = name.substringAfterLast('.', "").takeIf { it.length in 2..5 } ?: when {
+                mime.contains("png") -> "png"
+                mime.contains("webp") -> "webp"
+                else -> "jpg"
+            }
+            val out = File.createTempFile("herdr-share-", ".$ext", cacheDir)
+            contentResolver.openInputStream(uri)?.use { input ->
+                out.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+            Attachment(out, name, out.length(), mime)
+        } catch (_: Exception) {
+            null
         }
-        val ext = name.substringAfterLast('.', "").takeIf { it.length in 2..5 } ?: when {
-            mime.contains("png") -> "png"
-            mime.contains("webp") -> "webp"
-            else -> "jpg"
-        }
-        val out = File.createTempFile("herdr-share-", ".$ext", cacheDir)
-        contentResolver.openInputStream(uri)?.use { input ->
-            out.outputStream().use { output -> input.copyTo(output) }
-        } ?: return null
-        Attachment(out, name, mime, out.length())
-    } catch (_: Exception) {
-        null
     }
 }
 
