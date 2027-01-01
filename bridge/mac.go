@@ -457,5 +457,9 @@ func (m *mac) api(mux *http.ServeMux) {
 		mux.HandleFunc("POST "+prefix+"ext/tasks/step", m.taskStepHandler)
 		mux.HandleFunc("POST "+prefix+"ext/tasks/set", m.taskSetHandler)
 		mux.HandleFunc("POST "+prefix+"ext/tasks/add", m.taskAddHandler)
+		mux.HandleFunc("GET "+prefix+"ext/captures", m.capturesHandler)
+		mux.HandleFunc("GET "+prefix+"ext/captures/media", m.captureMediaHandler)
+		mux.HandleFunc("POST "+prefix+"ext/captures", m.captureAddHandler)
+		mux.HandleFunc("POST "+prefix+"ext/captures/action", m.captureActionHandler)
 	}
 }

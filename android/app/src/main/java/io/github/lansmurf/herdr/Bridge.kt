@@ -135,6 +135,30 @@ data class TaskBoard(
     val items: List<TaskItem>
 )
 
+data class CaptureMedia(val file: String, val url: String = "")
+
+data class CaptureItem(
+    val id: String,
+    val url: String,
+    val rawText: String,
+    val note: String,
+    val author: String,
+    val title: String,
+    val summary: String,
+    val area: String,
+    val kind: String,
+    val tags: List<String>,
+    val media: List<CaptureMedia>,
+    val status: String,
+    val at: String
+)
+
+data class CaptureBoard(
+    val at: String,
+    val canWrite: Boolean,
+    val items: List<CaptureItem>
+)
+
 data class SpaceInfo(val id: String, val name: String, val folder: String = "", val machine: String = "", val active: Boolean = false)
 
 data class Tree(val host: String, val online: Boolean, val offlineReason: String, val at: String,
@@ -144,6 +168,7 @@ data class Tree(val host: String, val online: Boolean, val offlineReason: String
                 val extensions: List<String> = emptyList()) {
     fun peer(terminal: String) = peers.find { it.terminal == terminal }
     val hasTasksExtension get() = "tasks" in extensions
+    val hasCapturesExtension get() = "captures" in extensions
 }
 data class Entry(val id: String, val role: String, val text: String, val tools: List<String>, val at: String)
 data class Transcript(val turn: Long, val messages: List<Entry>,
@@ -256,6 +281,34 @@ internal fun JSONObject.taskBoard(): TaskBoard {
         at = optString("at"),
         canWrite = optBoolean("can_write", false),
         orchestrators = orchMap,
+        items = items
+    )
+}
+
+internal fun JSONObject.captureBoard(): CaptureBoard {
+    val items = optJSONArray("items")?.objects { it ->
+        val media = it.optJSONArray("media")?.objects { m ->
+            CaptureMedia(m.optString("file"), m.optString("url"))
+        }.orEmpty()
+        CaptureItem(
+            id = it.getString("id"),
+            url = it.optString("url"),
+            rawText = it.optString("raw_text"),
+            note = it.optString("note"),
+            author = it.optString("author"),
+            title = it.optString("title"),
+            summary = it.optString("summary"),
+            area = it.optString("area"),
+            kind = it.optString("kind"),
+            tags = it.strings("tags"),
+            media = media,
+            status = it.optString("status", "pending"),
+            at = it.optString("at")
+        )
+    }.orEmpty()
+    return CaptureBoard(
+        at = optString("at"),
+        canWrite = optBoolean("can_write", false),
         items = items
     )
 }
@@ -604,6 +657,64 @@ object Bridge {
         return request("ext/tasks/add", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ ->
             root.taskBoard()
         }
+    }
+
+    suspend fun captures(): CaptureBoard = request("ext/captures") { root, _ -> root.captureBoard() }
+
+    suspend fun captureAdd(url: String = "", text: String = "", note: String = "", image: Attachment? = null): JSONObject {
+        if (image != null) {
+            return request("ext/captures", {
+                val mediaType = image.mimeType.toMediaTypeOrNull() ?: "image/jpeg".toMediaType()
+                val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+                if (url.isNotBlank()) mb.addFormDataPart("url", url.trim())
+                if (text.isNotBlank()) mb.addFormDataPart("text", text.trim())
+                if (note.isNotBlank()) mb.addFormDataPart("note", note.trim())
+                mb.addFormDataPart("file", image.name, image.file.asRequestBody(mediaType))
+                post(mb.build())
+            }) { root, _ -> root }
+        }
+        val body = JSONObject()
+            .put("url", url.trim())
+            .put("text", text.trim())
+            .put("note", note.trim())
+        return request("ext/captures", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ -> root }
+    }
+
+    suspend fun captureAction(id: String, action: String, area: String = ""): CaptureBoard {
+        val body = JSONObject().put("id", id).put("action", action)
+        if (area.isNotBlank()) body.put("area", area.trim())
+        return request("ext/captures/action", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ ->
+            root.captureBoard()
+        }
+    }
+
+    suspend fun captureMediaBytes(id: String, file: String): ByteArray = withContext(Dispatchers.IO) {
+        val path = "ext/captures/media?id=${URLEncoder.encode(id, "UTF-8")}&file=${URLEncoder.encode(file, "UTF-8")}"
+        val targets = targetsFor()
+        if (targets.isEmpty()) throw IOException("No linked machine")
+        var lastErr: Exception? = null
+        for (target in targets) {
+            try {
+                val isIroh = IrohTransport.isIrohEndpoint(target.endpoint)
+                val client = clientFor(
+                    endpoint = target.endpoint,
+                    certSha256 = target.machine.certSha256,
+                    connectTimeoutMs = if (isIroh) 15000L else 4000L,
+                    readTimeoutMs = 15000L,
+                    callTimeoutMs = 25000L
+                )
+                val rb = Request.Builder().url(IrohTransport.httpUrl(target.endpoint, "/api/$path"))
+                if (target.machine.token.isNotBlank()) rb.header("Authorization", "Bearer ${target.machine.token}")
+                client.newCall(rb.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    return@withContext requireNotNull(resp.body).bytes()
+                }
+            } catch (e: Exception) {
+                ensureActive()
+                lastErr = e
+            }
+        }
+        throw lastErr ?: IOException("Media unavailable")
     }
 
     suspend fun apk(): BuildInfo = withContext(Dispatchers.IO) {

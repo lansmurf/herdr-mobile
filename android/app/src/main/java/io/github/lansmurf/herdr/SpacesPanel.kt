@@ -59,7 +59,10 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
     val activeMachine = MachineStore.active
     val online = nav.tree.value?.online == true && nav.tree.error == null
     val tasksAvailable = nav.tree.value?.hasTasksExtension == true && nav.showTasksExtension
-    val showingTasks = tasksAvailable && nav.showTasks
+    val capturesAvailable = nav.tree.value?.hasCapturesExtension == true && nav.showCapturesExtension
+    val shelfAvailable = tasksAvailable || capturesAvailable
+    val showingTasks = shelfAvailable && nav.showTasks
+    val showingCold = showingTasks && (nav.showCold && capturesAvailable || !tasksAvailable)
     val currentPeer = if (nav.showQuickReturn && query.isEmpty() && !showingTasks) nav.peer else null
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(50.dp).padding(start = 12.dp, end = 6.dp),
@@ -77,7 +80,7 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
             }
             Spacer(Modifier.weight(1f))
             val activePeers = nav.tree.value?.peers.orEmpty().filter { it.activity != ActivityState.Quiet }
-            if (tasksAvailable) {
+            if (shelfAvailable) {
                 Row(Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
                     .background(if (showingTasks) Color(0xFF1E222E) else Selected)
                     .border(BorderStroke(.5.dp, if (showingTasks) Paper else Edge), RoundedCornerShape(9.dp))
@@ -87,7 +90,7 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                     }.padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Icon(Icons.Rounded.Checklist, "Tasks", Modifier.size(15.dp), tint = if (showingTasks) Paper else Muted)
-                    Caption("Tasks", if (showingTasks) Paper else Muted)
+                    Caption(if (tasksAvailable) "Tasks" else "Cold", if (showingTasks) Paper else Muted)
                 }
             }
             if (!showingTasks && (activePeers.isNotEmpty() || nav.showActive)) {
@@ -143,7 +146,15 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = Paper, fontSize = 14.5.sp),
                 cursorBrush = SolidColor(Paper)) { input ->
                 Box {
-                    if (query.isEmpty()) Text(if (showingTasks) "Search threads" else "Search spaces and peers", color = Dim, fontSize = 14.5.sp)
+                    if (query.isEmpty()) Text(
+                        when {
+                            showingCold -> "Search cold captures"
+                            showingTasks -> "Search threads"
+                            else -> "Search spaces and peers"
+                        },
+                        color = Dim,
+                        fontSize = 14.5.sp
+                    )
                     input()
                 }
             }
@@ -162,16 +173,31 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
             Rule()
         }
         if (showingTasks) {
-            TasksPanel(
-                nav = nav,
-                query = query.trim(),
-                addOpen = addTaskOpen,
-                dismissAdd = { addTaskOpen = false },
-                openAddForSaga = { saga ->
-                    nav.addTaskSaga = saga
-                    addTaskOpen = true
+            if (tasksAvailable && capturesAvailable) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    SegmentedRow(
+                        options = listOf(false to "Shelf", true to "Cold"),
+                        selected = if (showingCold) (true to "Cold") else (false to "Shelf"),
+                        label = { it.second }
+                    ) { (cold, _) ->
+                        nav.showCold = cold
+                    }
                 }
-            )
+            }
+            if (showingCold) {
+                CapturesPanel(nav = nav, query = query.trim())
+            } else {
+                TasksPanel(
+                    nav = nav,
+                    query = query.trim(),
+                    addOpen = addTaskOpen,
+                    dismissAdd = { addTaskOpen = false },
+                    openAddForSaga = { saga ->
+                        nav.addTaskSaga = saga
+                        addTaskOpen = true
+                    }
+                )
+            }
         } else {
             nav.tree.Content({ nav.refresh++ }) { tree ->
                 if (!tree.online) Caption("${tree.offlineReason} · Snapshot ${date(tree.at)}",

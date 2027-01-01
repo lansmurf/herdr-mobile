@@ -22,11 +22,15 @@ func (m *mac) extensions() []string {
 	if m.db == nil {
 		return []string{}
 	}
+	out := []string{}
 	var name string
-	if err := m.db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='todos'").Scan(&name); err != nil || name != "todos" {
-		return []string{}
+	if err := m.db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='todos'").Scan(&name); err == nil && name == "todos" {
+		out = append(out, "tasks")
 	}
-	return []string{"tasks"}
+	if m.hasCapturesTable() {
+		out = append(out, "captures")
+	}
+	return out
 }
 
 func (m *mac) ctxBin() string {

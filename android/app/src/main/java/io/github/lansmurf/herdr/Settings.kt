@@ -83,6 +83,9 @@ fun SettingsSheet(nav: Navigator, updater: Updater, onManageSpaces: () -> Unit =
                     if ("tasks" in detectedExtensions) {
                         ToggleRow("Tasks shelf", nav.showTasksExtension) { nav.updateTasksExtension(it) }
                     }
+                    if ("captures" in detectedExtensions) {
+                        ToggleRow("Cold captures", nav.showCapturesExtension) { nav.updateCapturesExtension(it) }
+                    }
                 }
             }
             Rule()

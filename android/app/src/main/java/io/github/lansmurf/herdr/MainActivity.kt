@@ -239,6 +239,8 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         private set
     var showTasksExtension by mutableStateOf(prefs.getBoolean("showTasksExtension", true))
         private set
+    var showCapturesExtension by mutableStateOf(prefs.getBoolean("showCapturesExtension", true))
+        private set
     var collapsedTaskSagas by mutableStateOf(
         prefs.getStringSet("taskCollapsedSagas", setOf("park", "done")).orEmpty().toSet()
     )
@@ -248,6 +250,7 @@ class Navigator(app: Application) : AndroidViewModel(app) {
     var drilledSpace by mutableStateOf<String?>(null)
     var showActive by mutableStateOf(false)
     var showTasks by mutableStateOf(false)
+    var showCold by mutableStateOf(false)
     var addTaskSaga by mutableStateOf<String?>(null)
     var linkingMachine by mutableStateOf(false)
 
@@ -278,8 +281,13 @@ class Navigator(app: Application) : AndroidViewModel(app) {
     }
     fun updateTasksExtension(next: Boolean) {
         showTasksExtension = next
-        if (!next) showTasks = false
+        if (!next && !showCapturesExtension) showTasks = false
         prefs.edit { putBoolean("showTasksExtension", next) }
+    }
+    fun updateCapturesExtension(next: Boolean) {
+        showCapturesExtension = next
+        if (!next) showCold = false
+        prefs.edit { putBoolean("showCapturesExtension", next) }
     }
     fun toggleTaskSagaCollapsed(key: String) {
         val next = if (key in collapsedTaskSagas) collapsedTaskSagas - key else collapsedTaskSagas + key
@@ -310,9 +318,11 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         drilledSpace = null
         showActive = false
         showTasks = false
+        showCold = false
         query = ""
         tree.clear()
         tasks.clear()
+        captures.clear()
         thread = Resource()
         refresh++
     }
@@ -347,6 +357,7 @@ class Navigator(app: Application) : AndroidViewModel(app) {
 
     val tree = Resource<Tree>()
     val tasks = Resource<TaskBoard>()
+    val captures = Resource<CaptureBoard>()
     val deskSignals = Resource<Set<String>>()
     val logged = mutableStateListOf<String>()
     var refresh by mutableIntStateOf(0)
@@ -462,9 +473,12 @@ private fun Herdr(
             drilled -> nav.drilledSpace = null
         }
     }
-    LaunchedEffect(owner, activeMachineId, nav.showTasks, nav.refresh, tree?.hasTasksExtension) {
-        if (nav.showTasks && tree?.hasTasksExtension == true) {
+    LaunchedEffect(owner, activeMachineId, nav.showTasks, nav.showCold, nav.refresh, tree?.hasTasksExtension, tree?.hasCapturesExtension) {
+        if (nav.showTasks && !nav.showCold && tree?.hasTasksExtension == true) {
             nav.tasks.load { Bridge.tasks() }
+        }
+        if (nav.showTasks && nav.showCold && tree?.hasCapturesExtension == true) {
+            nav.captures.load { Bridge.captures() }
         }
     }
     LaunchedEffect(pager.isScrollInProgress) {
@@ -489,8 +503,11 @@ private fun Herdr(
                 when (event) {
                     is Event.Spaces -> {
                         nav.tree.accept(event.tree)
-                        if (!event.tree.hasTasksExtension) nav.showTasks = false
-                        else if (nav.showTasks) launch { nav.tasks.load { Bridge.tasks() } }
+                        if (!event.tree.hasTasksExtension && !event.tree.hasCapturesExtension) nav.showTasks = false
+                        else if (nav.showTasks) {
+                            if (nav.showCold && event.tree.hasCapturesExtension) launch { nav.captures.load { Bridge.captures() } }
+                            else if (event.tree.hasTasksExtension) launch { nav.tasks.load { Bridge.tasks() } }
+                        }
                         ReplyWatches.update(event.tree)
                         if (!event.tree.online && terminal != null) feed.disconnected(event.tree.offlineReason)
                         if (terminal == null) reconnecting = false
