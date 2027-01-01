@@ -53,11 +53,14 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
     val query = nav.query
     var settingsOpen by remember { mutableStateOf(false) }
     var newPeerOpen by remember { mutableStateOf(false) }
+    var addTaskOpen by remember { mutableStateOf(false) }
     var machinesOpen by remember { mutableStateOf(false) }
     var manageSpacesOpen by remember { mutableStateOf(false) }
     val activeMachine = MachineStore.active
     val online = nav.tree.value?.online == true && nav.tree.error == null
-    val currentPeer = if (nav.showQuickReturn && query.isEmpty()) nav.peer else null
+    val tasksAvailable = nav.tree.value?.hasTasksExtension == true && nav.showTasksExtension
+    val showingTasks = tasksAvailable && nav.showTasks
+    val currentPeer = if (nav.showQuickReturn && query.isEmpty() && !showingTasks) nav.peer else null
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(50.dp).padding(start = 12.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -74,7 +77,20 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
             }
             Spacer(Modifier.weight(1f))
             val activePeers = nav.tree.value?.peers.orEmpty().filter { it.activity != ActivityState.Quiet }
-            if (activePeers.isNotEmpty() || nav.showActive) {
+            if (tasksAvailable) {
+                Row(Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
+                    .background(if (showingTasks) Color(0xFF1E222E) else Selected)
+                    .border(BorderStroke(.5.dp, if (showingTasks) Paper else Edge), RoundedCornerShape(9.dp))
+                    .clickable {
+                        focus.clearFocus()
+                        nav.showTasks = !nav.showTasks
+                    }.padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Icon(Icons.Rounded.Checklist, "Tasks", Modifier.size(15.dp), tint = if (showingTasks) Paper else Muted)
+                    Caption("Tasks", if (showingTasks) Paper else Muted)
+                }
+            }
+            if (!showingTasks && (activePeers.isNotEmpty() || nav.showActive)) {
                 val anyWorking = activePeers.any { it.activity == ActivityState.Working }
                 Row(Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
                     .background(if (nav.showActive) Color(0xFF1E222E) else Selected)
@@ -89,7 +105,7 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                 }
             }
             val waiting = nav.tree.value?.waiting.orEmpty()
-            if (waiting.isNotEmpty()) {
+            if (!showingTasks && waiting.isNotEmpty()) {
                 Row(Modifier.height(32.dp).clip(RoundedCornerShape(9.dp))
                     .background(Selected).clickable {
                         focus.clearFocus()
@@ -100,8 +116,16 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                     Caption(waiting.size.toString(), Paper)
                 }
             }
-            IconButton(onClick = { focus.clearFocus(); newPeerOpen = true }, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Rounded.Add, "New peer", Modifier.size(22.dp), tint = Paper)
+            IconButton(onClick = {
+                focus.clearFocus()
+                if (showingTasks) {
+                    nav.addTaskSaga = null
+                    addTaskOpen = true
+                } else {
+                    newPeerOpen = true
+                }
+            }, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.Add, if (showingTasks) "Add thread" else "New peer", Modifier.size(22.dp), tint = Paper)
             }
             IconButton(onClick = { focus.clearFocus(); settingsOpen = true }, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Rounded.Tune, "Display settings", Modifier.size(20.dp), tint = Muted)
@@ -119,7 +143,7 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = Paper, fontSize = 14.5.sp),
                 cursorBrush = SolidColor(Paper)) { input ->
                 Box {
-                    if (query.isEmpty()) Text("Search spaces and peers", color = Dim, fontSize = 14.5.sp)
+                    if (query.isEmpty()) Text(if (showingTasks) "Search threads" else "Search spaces and peers", color = Dim, fontSize = 14.5.sp)
                     input()
                 }
             }
@@ -137,13 +161,26 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
             }
             Rule()
         }
-        nav.tree.Content({ nav.refresh++ }) { tree ->
-            if (!tree.online) Caption("${tree.offlineReason} · Snapshot ${date(tree.at)}",
-                modifier = Modifier.padding(12.dp))
-            SpaceTabs(tree, nav, query.trim(), currentPeer, resume,
-                onManageSpaces = { focus.clearFocus(); manageSpacesOpen = true }) { peer ->
-                nav.query = ""
-                enter(peer)
+        if (showingTasks) {
+            TasksPanel(
+                nav = nav,
+                query = query.trim(),
+                addOpen = addTaskOpen,
+                dismissAdd = { addTaskOpen = false },
+                openAddForSaga = { saga ->
+                    nav.addTaskSaga = saga
+                    addTaskOpen = true
+                }
+            )
+        } else {
+            nav.tree.Content({ nav.refresh++ }) { tree ->
+                if (!tree.online) Caption("${tree.offlineReason} · Snapshot ${date(tree.at)}",
+                    modifier = Modifier.padding(12.dp))
+                SpaceTabs(tree, nav, query.trim(), currentPeer, resume,
+                    onManageSpaces = { focus.clearFocus(); manageSpacesOpen = true }) { peer ->
+                    nav.query = ""
+                    enter(peer)
+                }
             }
         }
     }

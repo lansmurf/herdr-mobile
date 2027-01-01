@@ -237,10 +237,18 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         private set
     var showQuickReturn by mutableStateOf(prefs.getBoolean("showQuickReturn", true))
         private set
+    var showTasksExtension by mutableStateOf(prefs.getBoolean("showTasksExtension", true))
+        private set
+    var collapsedTaskSagas by mutableStateOf(
+        prefs.getStringSet("taskCollapsedSagas", setOf("park", "done")).orEmpty().toSet()
+    )
+        private set
 
     var selectedSpace by mutableStateOf<String?>(null)
     var drilledSpace by mutableStateOf<String?>(null)
     var showActive by mutableStateOf(false)
+    var showTasks by mutableStateOf(false)
+    var addTaskSaga by mutableStateOf<String?>(null)
     var linkingMachine by mutableStateOf(false)
 
     fun updateSpaceLayout(next: SpaceLayout) {
@@ -268,6 +276,16 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         showQuickReturn = next
         prefs.edit { putBoolean("showQuickReturn", next) }
     }
+    fun updateTasksExtension(next: Boolean) {
+        showTasksExtension = next
+        if (!next) showTasks = false
+        prefs.edit { putBoolean("showTasksExtension", next) }
+    }
+    fun toggleTaskSagaCollapsed(key: String) {
+        val next = if (key in collapsedTaskSagas) collapsedTaskSagas - key else collapsedTaskSagas + key
+        collapsedTaskSagas = next
+        prefs.edit { putStringSet("taskCollapsedSagas", next) }
+    }
     var query by mutableStateOf("")
     var thread by mutableStateOf(Resource<Transcript>())
         private set
@@ -291,8 +309,10 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         selectedSpace = null
         drilledSpace = null
         showActive = false
+        showTasks = false
         query = ""
         tree.clear()
+        tasks.clear()
         thread = Resource()
         refresh++
     }
@@ -326,6 +346,7 @@ class Navigator(app: Application) : AndroidViewModel(app) {
     }
 
     val tree = Resource<Tree>()
+    val tasks = Resource<TaskBoard>()
     val deskSignals = Resource<Set<String>>()
     val logged = mutableStateListOf<String>()
     var refresh by mutableIntStateOf(0)
@@ -428,15 +449,22 @@ private fun Herdr(
             move(0)
         }
     }
-    val drilled = panel && nav.spaceLayout == SpaceLayout.Drill && nav.drilledSpace != null
-    val activeFilter = panel && nav.showActive
-    BackHandler(nav.doc != null || destination == 1 || pager.targetPage == 1 || nav.query.isNotEmpty() || activeFilter || drilled) {
+    val drilled = panel && !nav.showTasks && nav.spaceLayout == SpaceLayout.Drill && nav.drilledSpace != null
+    val activeFilter = panel && !nav.showTasks && nav.showActive
+    val tasksOpen = panel && nav.showTasks
+    BackHandler(nav.doc != null || destination == 1 || pager.targetPage == 1 || nav.query.isNotEmpty() || tasksOpen || activeFilter || drilled) {
         when {
             nav.doc != null -> nav.closeDoc()
             destination == 1 || pager.targetPage == 1 -> move(0)
             nav.query.isNotEmpty() -> { nav.query = ""; focus.clearFocus() }
+            tasksOpen -> nav.showTasks = false
             activeFilter -> nav.showActive = false
             drilled -> nav.drilledSpace = null
+        }
+    }
+    LaunchedEffect(owner, activeMachineId, nav.showTasks, nav.refresh, tree?.hasTasksExtension) {
+        if (nav.showTasks && tree?.hasTasksExtension == true) {
+            nav.tasks.load { Bridge.tasks() }
         }
     }
     LaunchedEffect(pager.isScrollInProgress) {
@@ -461,6 +489,8 @@ private fun Herdr(
                 when (event) {
                     is Event.Spaces -> {
                         nav.tree.accept(event.tree)
+                        if (!event.tree.hasTasksExtension) nav.showTasks = false
+                        else if (nav.showTasks) launch { nav.tasks.load { Bridge.tasks() } }
                         ReplyWatches.update(event.tree)
                         if (!event.tree.online && terminal != null) feed.disconnected(event.tree.offlineReason)
                         if (terminal == null) reconnecting = false

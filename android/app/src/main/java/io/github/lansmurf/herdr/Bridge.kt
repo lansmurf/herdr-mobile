@@ -91,13 +91,59 @@ data class Peer(
     }
 }
 
+data class TaskStep(
+    val num: Int,
+    val text: String,
+    val detail: String = "",
+    val ticket: String = "",
+    val prs: List<Int> = emptyList(),
+    val done: Boolean = false
+) {
+    val tickets: List<String> get() = ticket.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    val hasMore: Boolean get() = detail.isNotEmpty() || prs.isNotEmpty() || tickets.isNotEmpty() || text.length > 52
+}
+
+data class TaskItem(
+    val id: String,
+    val title: String,
+    val saga: String,
+    val priority: String,
+    val phase: String,
+    val note: String,
+    val ticket: String,
+    val prs: List<Int>,
+    val dueAt: String,
+    val doneAt: String,
+    val at: String,
+    val peerRef: String,
+    val live: Boolean,
+    val sharedTab: Boolean,
+    val exclusiveWorking: Boolean,
+    val resumable: Boolean,
+    val agent: String,
+    val steps: List<TaskStep>
+) {
+    val isDone get() = doneAt.isNotEmpty()
+    val openStepCount get() = steps.count { !it.done }
+    val doneStepCount get() = steps.count { it.done }
+}
+
+data class TaskBoard(
+    val at: String,
+    val canWrite: Boolean,
+    val orchestrators: Map<String, Boolean>,
+    val items: List<TaskItem>
+)
+
 data class SpaceInfo(val id: String, val name: String, val folder: String = "", val machine: String = "", val active: Boolean = false)
 
 data class Tree(val host: String, val online: Boolean, val offlineReason: String, val at: String,
                 val waiting: List<Question>, val spaces: List<String>, val peers: List<Peer>,
                 val spaceInfos: List<SpaceInfo> = emptyList(),
-                val hcMachines: List<String> = emptyList()) {
+                val hcMachines: List<String> = emptyList(),
+                val extensions: List<String> = emptyList()) {
     fun peer(terminal: String) = peers.find { it.terminal == terminal }
+    val hasTasksExtension get() = "tasks" in extensions
 }
 data class Entry(val id: String, val role: String, val text: String, val tools: List<String>, val at: String)
 data class Transcript(val turn: Long, val messages: List<Entry>,
@@ -115,7 +161,8 @@ data class ProbeResult(
     val quic: Boolean,
     val hasCtx: Boolean,
     val iroh: Boolean = false,
-    val irohId: String = ""
+    val irohId: String = "",
+    val extensions: List<String> = emptyList()
 )
 
 private fun <T> JSONArray.objects(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
@@ -155,7 +202,61 @@ internal fun JSONObject.tree(host: String): Tree {
         spaceInfos.map { it.name }.distinct(),
         optJSONArray("peers")?.objects { it.peer() }.orEmpty(),
         spaceInfos.distinctBy { it.name },
-        strings("hc_machines")
+        strings("hc_machines"),
+        strings("extensions")
+    )
+}
+
+private fun JSONObject.ints(key: String) = optJSONArray(key)?.let { arr -> List(arr.length(), arr::getInt) }.orEmpty()
+
+internal fun JSONObject.taskBoard(): TaskBoard {
+    val orchObj = optJSONObject("orchestrators")
+    val orchMap = buildMap {
+        if (orchObj != null) {
+            val keys = orchObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (orchObj.optBoolean(k, false)) put(k, true)
+            }
+        }
+    }
+    val items = optJSONArray("items")?.objects { it ->
+        val steps = it.optJSONArray("steps")?.objects { s ->
+            TaskStep(
+                num = s.optInt("num", 0),
+                text = s.optString("text"),
+                detail = s.optString("detail"),
+                ticket = s.optString("ticket"),
+                prs = s.ints("prs"),
+                done = s.optBoolean("done", false)
+            )
+        }.orEmpty()
+        TaskItem(
+            id = it.getString("id"),
+            title = it.optString("title"),
+            saga = it.optString("saga"),
+            priority = it.optString("priority", "core").ifBlank { "core" },
+            phase = it.optString("phase"),
+            note = it.optString("note"),
+            ticket = it.optString("ticket"),
+            prs = it.ints("prs"),
+            dueAt = it.optString("due_at"),
+            doneAt = it.optString("done_at"),
+            at = it.optString("at"),
+            peerRef = it.optString("peer_ref"),
+            live = it.optBoolean("live", false),
+            sharedTab = it.optBoolean("shared_tab", false),
+            exclusiveWorking = it.optBoolean("exclusive_working", false),
+            resumable = it.optBoolean("resumable", false),
+            agent = it.optString("agent"),
+            steps = steps
+        )
+    }.orEmpty()
+    return TaskBoard(
+        at = optString("at"),
+        canWrite = optBoolean("can_write", false),
+        orchestrators = orchMap,
+        items = items
     )
 }
 
@@ -294,7 +395,8 @@ object Bridge {
                         quic = json.optBoolean("quic", false),
                         hasCtx = json.optBoolean("ctx", false),
                         iroh = json.optBoolean("iroh", false),
-                        irohId = json.optString("iroh_id")
+                        irohId = json.optString("iroh_id"),
+                        extensions = json.strings("extensions")
                     )
                 }
             } catch (e: Rejected) {
@@ -473,6 +575,35 @@ object Bridge {
     suspend fun closeSpace(id: String) {
         val body = JSONObject().put("id", id).put("confirmed", true)
         request("spaces/close", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { _, _ -> Unit }
+    }
+
+    suspend fun tasks(): TaskBoard = request("ext/tasks") { root, _ -> root.taskBoard() }
+
+    suspend fun taskStep(id: String, action: String, num: Int = 0, text: String = ""): TaskBoard {
+        val body = JSONObject().put("id", id).put("action", action)
+        if (num > 0) body.put("num", num)
+        if (text.isNotBlank()) body.put("text", text.trim())
+        return request("ext/tasks/step", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ ->
+            root.taskBoard()
+        }
+    }
+
+    suspend fun taskSet(id: String, action: String, priority: String = "", due: String = ""): TaskBoard {
+        val body = JSONObject().put("id", id).put("action", action)
+        if (priority.isNotBlank()) body.put("priority", priority)
+        if (action == "due") body.put("due", due)
+        return request("ext/tasks/set", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ ->
+            root.taskBoard()
+        }
+    }
+
+    suspend fun taskAdd(title: String, saga: String = "", priority: String = "core", due: String = ""): TaskBoard {
+        val body = JSONObject().put("title", title.trim()).put("priority", priority)
+        if (saga.isNotBlank()) body.put("saga", saga.trim())
+        if (due.isNotBlank()) body.put("due", due.trim())
+        return request("ext/tasks/add", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ ->
+            root.taskBoard()
+        }
     }
 
     suspend fun apk(): BuildInfo = withContext(Dispatchers.IO) {

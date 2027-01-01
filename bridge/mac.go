@@ -257,7 +257,7 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		}
 		return cmp.Or(cmp.Compare(rank[b.Status], rank[a.Status]), cmp.Compare(b.MS, a.MS), cmp.Compare(a.Space, b.Space), cmp.Compare(a.Name, b.Name))
 	})
-	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": m.hcMachines(ctx)}, nil
+	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": m.hcMachines(ctx), "extensions": m.extensions()}, nil
 }
 func (m *mac) transcript(ctx context.Context, a string, limit int) (object, error) {
 	m.mu.RLock()
@@ -427,7 +427,7 @@ func (m *mac) api(mux *http.ServeMux) {
 			if irohOn && m.id != nil {
 				irohID = m.id.IrohID
 			}
-			reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "iroh": irohOn, "iroh_id": irohID, "ctx": m.db != nil})
+			reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "iroh": irohOn, "iroh_id": irohID, "ctx": m.db != nil, "extensions": m.extensions()})
 		})
 		mux.HandleFunc("GET "+prefix+"spaces", func(w http.ResponseWriter, r *http.Request) { data, err := m.spaces(r.Context()); result(w, data, err) })
 		mux.HandleFunc("GET "+prefix+"transcript", func(w http.ResponseWriter, r *http.Request) {
@@ -453,5 +453,9 @@ func (m *mac) api(mux *http.ServeMux) {
 		mux.HandleFunc("POST "+prefix+"spaces/close", m.closeSpaceHandler)
 		mux.HandleFunc("POST "+prefix+"seen", m.post)
 		mux.HandleFunc("GET "+prefix+"events", m.events)
+		mux.HandleFunc("GET "+prefix+"ext/tasks", m.tasksHandler)
+		mux.HandleFunc("POST "+prefix+"ext/tasks/step", m.taskStepHandler)
+		mux.HandleFunc("POST "+prefix+"ext/tasks/set", m.taskSetHandler)
+		mux.HandleFunc("POST "+prefix+"ext/tasks/add", m.taskAddHandler)
 	}
 }

@@ -75,6 +75,16 @@ fun SettingsSheet(nav: Navigator, updater: Updater, onManageSpaces: () -> Unit =
                 ToggleRow("Sticky prompt bar in chat", nav.showPromptAnchor) { nav.updatePromptAnchor(it) }
                 ToggleRow("Quick return button", nav.showQuickReturn) { nav.updateQuickReturn(it) }
             }
+            val detectedExtensions = nav.tree.value?.extensions.orEmpty()
+            if (detectedExtensions.isNotEmpty()) {
+                Rule()
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Caption("Extensions (auto-detected)")
+                    if ("tasks" in detectedExtensions) {
+                        ToggleRow("Tasks shelf", nav.showTasksExtension) { nav.updateTasksExtension(it) }
+                    }
+                }
+            }
             Rule()
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Caption("Herdr ${BuildConfig.VERSION_NAME}", Dim, Modifier.weight(1f))

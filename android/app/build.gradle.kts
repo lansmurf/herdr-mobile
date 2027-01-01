@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.lansmurf.herdr"
         minSdk = 34
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.5.1"
+        versionCode = 5
+        versionName = "0.6.0"
         buildConfigField("String", "RELEASES_REPO", "\"lansmurf/herdr-mobile\"")
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
