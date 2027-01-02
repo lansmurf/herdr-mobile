@@ -102,7 +102,53 @@ func (t terminal) kind() string {
 var uuidRE = regexp.MustCompile(`^[0-9a-f-]{36}$`)
 var agyPath = regexp.MustCompile(`antigravity-cli/(?:presence|conversations)/([0-9a-f-]{36})\.(?:lock|db)`)
 var claudeFile = regexp.MustCompile(`/\.claude/projects/[^/]+/[0-9a-f-]{36}\.jsonl$`)
+var claudeSlugRE = regexp.MustCompile(`[^A-Za-z0-9-]+`)
 var piStampRE = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)_`)
+
+func claudeProjectFile(home, cwd, id string) (string, error) {
+	if !uuidRE.MatchString(id) {
+		return "", nil
+	}
+	var patterns []string
+	if cwd != "" {
+		encoded := claudeSlugRE.ReplaceAllString(cwd, "-")
+		patterns = append(patterns, filepath.Join(home, ".claude/projects", encoded, id+".jsonl"))
+	}
+	patterns = append(patterns, filepath.Join(home, ".claude/projects", "*", id+".jsonl"))
+	for _, pat := range patterns {
+		files, err := filepath.Glob(pat)
+		if err != nil {
+			return "", err
+		}
+		if len(files) > 0 {
+			return files[len(files)-1], nil
+		}
+	}
+	return "", nil
+}
+
+func resolveClaudeByPID(home, fallbackCwd string, pids ...int) (string, error) {
+	for _, pid := range pids {
+		if pid <= 0 {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(home, ".claude/sessions", strconv.Itoa(pid)+".json"))
+		if err != nil {
+			continue
+		}
+		var sess struct {
+			SessionID string `json:"sessionId"`
+			Cwd       string `json:"cwd"`
+		}
+		if json.Unmarshal(raw, &sess) != nil || sess.SessionID == "" {
+			continue
+		}
+		if path, err := claudeProjectFile(home, first(sess.Cwd, fallbackCwd), sess.SessionID); err != nil || path != "" {
+			return path, err
+		}
+	}
+	return "", nil
+}
 
 func resolvePi(home string, t terminal, p process) (string, error) {
 	for i, a := range p.Argv {
@@ -235,11 +281,14 @@ func resolve(ctx context.Context, home string, t terminal) (string, error) {
 			continue
 		}
 		id := p.Argv[i+1]
-		var patterns []string
 		if kind == "claude" && (a == "--resume" || a == "-r") {
-			encoded := strings.NewReplacer("/", "-", ".", "-").Replace(p.Cwd)
-			patterns = []string{".claude/projects/" + encoded + "/" + id + ".jsonl", ".claude/projects/*/" + id + ".jsonl"}
-		} else if kind == "codex" && a == "resume" {
+			if path, err := claudeProjectFile(home, p.Cwd, id); err != nil || path != "" {
+				return path, err
+			}
+			continue
+		}
+		var patterns []string
+		if kind == "codex" && a == "resume" {
 			patterns = []string{".codex/sessions/*/*/*/*" + id + ".jsonl"}
 		}
 		for _, pat := range patterns {
@@ -252,6 +301,11 @@ func resolve(ctx context.Context, home string, t terminal) (string, error) {
 			}
 		}
 	}
+	if kind == "claude" {
+		if path, err := resolveClaudeByPID(home, p.Cwd, p.PID, t.PID); err != nil || path != "" {
+			return path, err
+		}
+	}
 	if p.PID <= 0 {
 		return "", nil
 	}
@@ -260,6 +314,17 @@ func resolve(ctx context.Context, home string, t terminal) (string, error) {
 	var exit *exec.ExitError
 	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
 		return "", fmt.Errorf("pgrep: %w", err)
+	}
+	if kind == "claude" {
+		var kidPIDs []int
+		for _, s := range strings.Fields(string(kids)) {
+			if kp, e := strconv.Atoi(s); e == nil && kp > 0 {
+				kidPIDs = append(kidPIDs, kp)
+			}
+		}
+		if path, err := resolveClaudeByPID(home, p.Cwd, kidPIDs...); err != nil || path != "" {
+			return path, err
+		}
 	}
 	out, err := command(ctx, 3, "lsof", "-nP", "-Fn", "-p", strings.Join(append([]string{pid}, strings.Fields(string(kids))...), ","))
 	if err != nil && len(out) == 0 {

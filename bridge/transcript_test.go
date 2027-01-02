@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -49,5 +51,29 @@ func TestSeenAndFooter(t *testing.T) {
 	}
 	if !isWaiting("· 2 background tasks") || isWaiting("· 2 background tasks\n• esc to interrupt") {
 		t.Fatal("working footer misclassified")
+	}
+}
+
+func TestResolveClaudeByPID(t *testing.T) {
+	home := t.TempDir()
+	id := "65bcb071-fd24-445c-b12a-b95c8a8c0d95"
+	projDir := filepath.Join(home, ".claude/projects/-tmp-my-project-dir")
+	if err := os.MkdirAll(projDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(projDir, id+".jsonl")
+	if err := os.WriteFile(want, []byte("{}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(home, ".claude/sessions")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "34435.json"), []byte(`{"pid":34435,"sessionId":"`+id+`","cwd":"/tmp/my_project_dir"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveClaudeByPID(home, "", 34435)
+	if err != nil || got != want {
+		t.Fatalf("got %q, err=%v; want %q", got, err, want)
 	}
 }
