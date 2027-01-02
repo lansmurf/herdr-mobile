@@ -7,7 +7,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.util.Log
+import android.util.LruCache
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -34,6 +36,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,35 +44,45 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
-import java.util.concurrent.ConcurrentHashMap
 
-private object MediaCache {
-    private val map = ConcurrentHashMap<String, Bitmap>()
-    fun get(key: String): Bitmap? = map[key]
-    fun put(key: String, bmp: Bitmap) {
-        if (map.size > 48) map.clear()
-        map[key] = bmp
-    }
+private data class PreviewKey(val machine: String, val id: String, val file: String, val width: Int)
+private val previews = object : LruCache<PreviewKey, Bitmap>(16 * 1024 * 1024) {
+    override fun sizeOf(key: PreviewKey, value: Bitmap) = value.allocationByteCount
 }
 
+internal fun decodePreview(source: ImageDecoder.Source, width: Int, crop: Boolean = false): Bitmap =
+    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+        val size = info.size
+        val target = width.coerceAtLeast(1)
+        val side = if (crop) minOf(size.width, size.height) else size.width
+        // Bound the long edge too, including panoramic photos and tall screenshots.
+        val sample = maxOf(1, side / target, maxOf(size.width, size.height) / (target * 3))
+        decoder.setTargetSampleSize(sample)
+    }
+
 @Composable
-private fun rememberCaptureBitmap(id: String, file: String): Bitmap? {
-    val key = "$id/$file"
-    var bmp by remember(key) { mutableStateOf(MediaCache.get(key)) }
+private fun rememberCaptureBitmap(id: String, file: String, thumbnail: Boolean = false): Bitmap? {
+    val machine = MachineStore.active ?: return null
+    val width = if (thumbnail) with(LocalDensity.current) { 62.dp.roundToPx() }
+        else LocalContext.current.resources.displayMetrics.widthPixels
+    val key = PreviewKey(machine.id, id, file, width)
+    var bmp by remember(key) { mutableStateOf(previews.get(key)) }
     LaunchedEffect(key) {
         if (bmp != null) return@LaunchedEffect
         try {
-            val bytes = Bridge.captureMediaBytes(id, file)
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            if (decoded != null) {
-                MediaCache.put(key, decoded)
-                bmp = decoded
+            bmp = withContext(Dispatchers.IO) {
+                val bytes = Bridge.captureMediaBytes(machine, id, file)
+                decodePreview(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), width, thumbnail)
+                    .also { previews.put(key, it) }
             }
-        } catch (_: Exception) {
-        }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Log.w("Herdr", "Capture preview failed", e) }
     }
     return bmp
 }
@@ -191,8 +204,7 @@ fun CapturesPanel(nav: Navigator, query: String) {
                     mutationError = null
                     scope.launch {
                         try {
-                            val updated = op()
-                            nav.captures.accept(updated)
+                            nav.captures.mutate(op)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -223,7 +235,7 @@ private fun FilterChipPill(label: String, selected: Boolean, onClick: () -> Unit
 @Composable
 private fun CaptureCardRow(item: CaptureItem, onClick: () -> Unit) {
     val firstMedia = item.media.firstOrNull()?.file?.takeIf(String::isNotBlank)
-    val thumb = firstMedia?.let { rememberCaptureBitmap(item.id, it) }
+    val thumb = firstMedia?.let { rememberCaptureBitmap(item.id, it, thumbnail = true) }
     val pending = item.status == "pending"
     val meta = listOfNotNull(
         item.kind.ifBlank { if (pending) "classifying" else null },

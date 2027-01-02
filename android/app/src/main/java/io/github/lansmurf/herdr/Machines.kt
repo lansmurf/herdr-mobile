@@ -55,6 +55,7 @@ object MachineStore {
 
     fun init(context: Context) {
         if (prefs != null) return
+        Routes.init(context.applicationContext)
         val p = context.applicationContext.getSharedPreferences("herdr_machines", Context.MODE_PRIVATE)
         prefs = p
         val raw = p.getString("list", null)

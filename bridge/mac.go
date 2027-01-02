@@ -116,16 +116,17 @@ type peer struct {
 	Titles   []string `json:"waiting_titles"`
 }
 type space struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Folder  string `json:"folder,omitempty"`
-	Machine string `json:"machine,omitempty"`
-	Active  bool   `json:"active"`
-	Working int    `json:"working_count"`
-	Done    int    `json:"done_count"`
-	Blocked int    `json:"blocked_count"`
-	Waiting int    `json:"waiting_count"`
-	Tabs    []peer `json:"tabs"`
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Folder   string   `json:"folder,omitempty"`
+	Machine  string   `json:"machine,omitempty"`
+	Active   bool     `json:"active"`
+	Working  int      `json:"working_count"`
+	Done     int      `json:"done_count"`
+	Blocked  int      `json:"blocked_count"`
+	Waiting  int      `json:"waiting_count"`
+	Tabs     []peer   `json:"tabs,omitzero"`
+	TabOrder []string `json:"tab_order,omitempty"`
 }
 
 func (m *mac) lanEndpoints() []string {
@@ -138,7 +139,7 @@ func (m *mac) lanEndpoints() []string {
 	return out
 }
 
-func (m *mac) spaces(ctx context.Context) (object, error) {
+func (m *mac) spaces(ctx context.Context, compact bool) (object, error) {
 	questions, err := m.waiting(ctx)
 	if err != nil {
 		return nil, err
@@ -222,7 +223,7 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 			Pinned: v.Labels["herdr.pinned"] != "", Turn: v.Turn, Seen: seen,
 			Unread: status == "done" || v.Turn > 0 && v.Turn > seen && status != "working",
 			MS:     v.StatusMS, Title: strings.TrimSpace(v.Status.Title), Preview: preview,
-			Focus: strings.TrimSpace(v.Labels["herdr.focus"]),
+			Focus:   strings.TrimSpace(v.Labels["herdr.focus"]),
 			Summary: first(v.latest.summary, preview), Prompt: v.latest.prompt,
 			Asks:    v.latest.question && status != "working" && status != "waiting",
 			Goal:    (v.latest.goal || v.Labels["herdr.goal"] != "") && (status == "working" || status == "waiting"),
@@ -256,8 +257,20 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 			sp.Done++
 		}
 		sp.Waiting += tab.Waiting
-		sp.Tabs = append(sp.Tabs, tab)
+		if compact {
+			sp.TabOrder = append(sp.TabOrder, a)
+		} else {
+			sp.Tabs = append(sp.Tabs, tab)
+		}
 		peers = append(peers, tab)
+	}
+	if compact {
+		for _, sp := range spaces {
+			sp.Tabs = nil
+		}
+	}
+	if s.machines == nil {
+		s.machines = []string{}
 	}
 	slices.SortStableFunc(peers, func(a, b peer) int {
 		if a.Pinned != b.Pinned {
@@ -268,7 +281,7 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		}
 		return cmp.Or(cmp.Compare(rank[b.Status], rank[a.Status]), cmp.Compare(b.MS, a.MS), cmp.Compare(a.Space, b.Space), cmp.Compare(a.Name, b.Name))
 	})
-	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": m.hcMachines(ctx), "extensions": m.extensions(), "lan_endpoints": m.lanEndpoints()}, nil
+	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": s.machines, "extensions": m.extensions(), "lan_endpoints": m.lanEndpoints()}, nil
 }
 func (m *mac) transcript(ctx context.Context, a string, limit int) (object, error) {
 	m.mu.RLock()
@@ -440,7 +453,10 @@ func (m *mac) api(mux *http.ServeMux) {
 			}
 			reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "iroh": irohOn, "iroh_id": irohID, "ctx": m.db != nil, "extensions": m.extensions(), "lan_endpoints": m.lanEndpoints()})
 		})
-		mux.HandleFunc("GET "+prefix+"spaces", func(w http.ResponseWriter, r *http.Request) { data, err := m.spaces(r.Context()); result(w, data, err) })
+		mux.HandleFunc("GET "+prefix+"spaces", func(w http.ResponseWriter, r *http.Request) {
+			data, err := m.spaces(r.Context(), r.URL.Query().Get("compact") == "1")
+			result(w, data, err)
+		})
 		mux.HandleFunc("GET "+prefix+"transcript", func(w http.ResponseWriter, r *http.Request) {
 			a := strings.TrimSpace(r.URL.Query().Get("terminal"))
 			if !validTerm.MatchString(a) {

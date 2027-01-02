@@ -30,11 +30,12 @@ func start(w http.ResponseWriter, r *http.Request) (stream, string, bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
 	if r.Method == "HEAD" {
-		w.WriteHeader(200)
 		return stream{}, "", false
 	}
-	return stream{w, http.NewResponseController(w)}, a, true
+	s := stream{w, http.NewResponseController(w)}
+	return s, a, s.write(nil) == nil
 }
 
 func (s stream) write(b []byte) error {
@@ -69,12 +70,52 @@ func (m *mac) events(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	sub, unsubscribe := m.hub.subscribe(a)
 	defer unsubscribe()
+	compact := r.URL.Query().Get("compact") == "1"
 	var lastSpaces, lastTranscript object
+	// Database writes can leave the peer tree identical. Only inspect the
+	// visible shelf, and compare its contents independently of spaces.
+	var loadShelf func(context.Context) (object, error)
+	shelf := r.URL.Query().Get("shelf")
+	switch shelf {
+	case "tasks":
+		loadShelf = m.tasksPayload
+	case "captures":
+		loadShelf = m.capturesPayload
+	}
+	var lastShelf object
+	var lastLive taskLive
+	var lastVersion uint64
+	checkShelf := func() error {
+		if loadShelf == nil {
+			return nil
+		}
+		version := m.hub.boardVersion.Load()
+		var live taskLive
+		if shelf == "tasks" {
+			live = m.snapshot().taskLive()
+		}
+		if lastShelf != nil && version == lastVersion && reflect.DeepEqual(live, lastLive) {
+			return nil
+		}
+		board, err := loadShelf(ctx)
+		if err != nil {
+			log.Print(err)
+			lastShelf = nil
+			return s.event("shelf", object{"error": err.Error()})
+		}
+		lastVersion, lastLive = version, live
+		delete(board, "at")
+		if reflect.DeepEqual(lastShelf, board) {
+			return nil
+		}
+		lastShelf = board
+		return s.event("shelf", object{})
+	}
 	send := func(name string) error {
 		var data object
 		var err error
 		if name == "spaces" {
-			data, err = m.spaces(ctx)
+			data, err = m.spaces(ctx, compact)
 		} else {
 			data, err = m.transcript(ctx, a, 60)
 		}
@@ -82,6 +123,9 @@ func (m *mac) events(w http.ResponseWriter, r *http.Request) {
 			return s.failure(err)
 		}
 		if name == "spaces" {
+			if loadShelf != nil {
+				data["shelf_events"] = true
+			}
 			if lastSpaces != nil {
 				lastSpaces["at"] = data["at"]
 			}
@@ -90,6 +134,10 @@ func (m *mac) events(w http.ResponseWriter, r *http.Request) {
 			}
 			lastSpaces = data
 		} else {
+			if compact {
+				// Android reads peer status from spaces. Compare only its transcript fields.
+				data = object{"terminal": a, "messages": data["messages"], "turn": data["turn"], "waiting": data["waiting"], "docs": data["docs"], "goal": data["goal"], "helpers": data["helpers"]}
+			}
 			if reflect.DeepEqual(lastTranscript, data) {
 				return nil
 			}
@@ -97,7 +145,7 @@ func (m *mac) events(w http.ResponseWriter, r *http.Request) {
 		}
 		return s.event(name, data)
 	}
-	if send("spaces") != nil || a != "" && send("transcript") != nil {
+	if send("spaces") != nil || a != "" && send("transcript") != nil || checkShelf() != nil {
 		return
 	}
 	tick := time.NewTicker(keepalive)
@@ -113,7 +161,7 @@ func (m *mac) events(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-due:
 			due = nil
-			if send("spaces") != nil {
+			if send("spaces") != nil || checkShelf() != nil {
 				return
 			}
 		case <-sub.transcript:
@@ -200,7 +248,7 @@ func (p *proxyBridge) events(w http.ResponseWriter, r *http.Request) {
 	var reason string
 	var lastWaiting any
 	offline := func() error {
-		data, err := p.offline(ctx, reason)
+		data, err := p.offline(ctx, reason, r.URL.Query().Get("compact") == "1")
 		if err != nil {
 			return s.failure(err)
 		}

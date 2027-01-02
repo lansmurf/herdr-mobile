@@ -2,6 +2,7 @@ package io.github.lansmurf.herdr
 
 import android.content.Context
 import android.util.Log
+import android.os.SystemClock
 import computer.iroh.BiStream
 import computer.iroh.Connection
 import computer.iroh.Endpoint
@@ -18,6 +19,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -55,8 +58,12 @@ object IrohTransport {
     @Volatile
     private var endpoint: Endpoint? = null
 
-    private val connections = ConcurrentHashMap<String, Connection>()
-    private val lastActivityMs = ConcurrentHashMap<String, Long>()
+    internal class Shared(val connection: Connection) {
+        @Volatile var lastActivity = SystemClock.elapsedRealtime()
+        val streams = AtomicInteger()
+    }
+
+    private val connections = ConcurrentHashMap<String, Shared>()
     private val connectMutexes = ConcurrentHashMap<String, Mutex>()
     private val baseClients = ConcurrentHashMap<String, OkHttpClient>()
 
@@ -95,19 +102,23 @@ object IrohTransport {
     }
 
     fun onForeground() {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         for ((id, conn) in connections.entries.toList()) {
-            val last = lastActivityMs[id] ?: 0L
-            if (conn.closeReason() != null || now - last > 20_000L) {
+            if (conn.connection.closeReason() != null || (conn.streams.get() == 0 && now - conn.lastActivity > 20_000L)) {
                 evict(id, conn)
             }
         }
         onNetworkChanged()
     }
 
-    fun evictEndpoint(endpointUrl: String) {
-        val id = parseEndpointId(endpointUrl) ?: return
-        connections[id]?.let { evict(id, it) }
+    // A replacement can already be serving other calls when this request fails.
+    internal class Attempt {
+        @Volatile internal var connection: Shared? = null
+
+        fun failed(endpoint: String) {
+            val id = parseEndpointId(endpoint) ?: return
+            connection?.let { evict(id, it) }
+        }
     }
 
     fun onNetworkChanged() {
@@ -134,6 +145,11 @@ object IrohTransport {
             OkHttpClient.Builder()
                 .socketFactory(IrohSocketFactory(id))
                 .dns(syntheticDns)
+                .addNetworkInterceptor { chain ->
+                    val socket = chain.connection()?.socket() as? IrohSocket
+                    chain.request().tag(Attempt::class.java)?.connection = socket?.connection
+                    chain.proceed(chain.request())
+                }
                 .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .retryOnConnectionFailure(false)
@@ -162,14 +178,18 @@ object IrohTransport {
         }
     }
 
-    internal suspend fun openBiStream(endpointId: String, connectTimeoutMs: Long): BiStream {
+    private suspend fun openBiStream(endpointId: String, connectTimeoutMs: Long): Pair<Shared, BiStream> {
         connections[endpointId]?.let { existing ->
-            if (existing.closeReason() == null) {
+            if (existing.connection.closeReason() == null) {
                 try {
-                    val bi = existing.openBi()
-                    lastActivityMs[endpointId] = System.currentTimeMillis()
-                    return bi
-                } catch (_: Exception) {
+                    val bi = existing.connection.openBi()
+                    existing.lastActivity = SystemClock.elapsedRealtime()
+                    return existing to bi
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w("Herdr", "Opening cached Iroh stream failed", e)
                     evict(endpointId, existing)
                 }
             } else {
@@ -180,33 +200,34 @@ object IrohTransport {
         val lock = connectMutexes.computeIfAbsent(endpointId) { Mutex() }
         val conn = lock.withLock {
             connections[endpointId]?.let { existing ->
-                if (existing.closeReason() == null) return@withLock existing
+                if (existing.connection.closeReason() == null) return@withLock existing
                 evict(endpointId, existing)
             }
             val ep = getEndpoint()
             val epId = EndpointId.fromString(endpointId)
             val addr = EndpointAddr(epId, null, emptyList())
             val timeout = if (connectTimeoutMs > 0L) connectTimeoutMs else 12000L
-            val fresh = withTimeout(timeout) { ep.connect(addr, ALPN) }
+            val fresh = Shared(withTimeout(timeout) { ep.connect(addr, ALPN) })
             connections[endpointId] = fresh
-            lastActivityMs[endpointId] = System.currentTimeMillis()
             fresh
         }
 
         return try {
-            val bi = conn.openBi()
-            lastActivityMs[endpointId] = System.currentTimeMillis()
-            bi
+            val bi = conn.connection.openBi()
+            conn.lastActivity = SystemClock.elapsedRealtime()
+            conn to bi
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             evict(endpointId, conn)
             throw e
         }
     }
 
-    private fun evict(endpointId: String, conn: Connection) {
+    private fun evict(endpointId: String, conn: Shared) {
         if (connections.remove(endpointId, conn)) {
-            lastActivityMs.remove(endpointId)
-            transportScope.launch { runCatching { conn.close() } }
+            transportScope.launch { runCatching { conn.connection.close() } }
         }
     }
 
@@ -231,6 +252,9 @@ object IrohTransport {
         @Volatile
         private var connected = false
 
+        @Volatile
+        var connection: Shared? = null
+            private set
         @Volatile
         private var biStream: BiStream? = null
         @Volatile
@@ -268,11 +292,19 @@ object IrohTransport {
 
         override fun connect(endpoint: SocketAddress?, timeout: Int) {
             val timeoutMs = if (timeout > 0) timeout.toLong() else 15000L
-            val bi = awaitSocket { openBiStream(endpointId, timeoutMs) }
-            biStream = bi
-            sendStream = bi.send()
-            recvStream = bi.recv()
-            connected = true
+            val (owner, bi) = awaitSocket { openBiStream(endpointId, timeoutMs) }
+            synchronized(this) {
+                if (closed.get()) {
+                    transportScope.launch { bi.close() }
+                    throw SocketException("Iroh socket closed")
+                }
+                connection = owner
+                owner.streams.incrementAndGet()
+                biStream = bi
+                sendStream = bi.send()
+                recvStream = bi.recv()
+                connected = true
+            }
         }
 
         override fun getInputStream(): InputStream = input
@@ -312,6 +344,12 @@ object IrohTransport {
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 socketScope.cancel()
+                synchronized(this) {
+                    connection?.let {
+                        it.lastActivity = SystemClock.elapsedRealtime()
+                        it.streams.decrementAndGet()
+                    }
+                }
                 val s = sendStream
                 val r = recvStream
                 val bi = biStream
@@ -371,7 +409,6 @@ object IrohTransport {
                     eof = true
                     return -1
                 }
-                lastActivityMs[endpointId] = System.currentTimeMillis()
                 val take = minOf(len, chunk.size)
                 System.arraycopy(chunk, 0, b, off, take)
                 if (take < chunk.size) {

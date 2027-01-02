@@ -3,6 +3,10 @@ package io.github.lansmurf.herdr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
@@ -419,59 +423,29 @@ object Bridge {
             .build()
     }
 
-    internal data class Target(val machine: Machine, val endpoint: String)
+    internal data class Target(val machine: Machine, val endpoint: String, val routes: Routes) {
+        val attempt = IrohTransport.Attempt()
 
-    private val preferredEndpoints = ConcurrentHashMap<String, String>()
-    private val lanRetryAfterMs = ConcurrentHashMap<String, Long>()
+        fun success(lan: List<String> = emptyList()) = routes.success(machine, endpoint, lan)
 
-    internal fun recordSuccess(machineId: String, endpoint: String, lanEndpoints: List<String> = emptyList()) {
-        preferredEndpoints[machineId] = endpoint
-        if (MachineStore.isPrivateLanEndpoint(endpoint)) {
-            lanRetryAfterMs.remove(machineId)
-        }
-        if (lanEndpoints.isNotEmpty()) {
-            MachineStore.updateLanEndpoints(machineId, lanEndpoints)
+        fun failed() {
+            attempt.failed(endpoint)
+            routes.failed(machine, endpoint)
         }
     }
 
-    internal fun recordLanFailure(machineId: String, endpoint: String) {
-        if (!MachineStore.isPrivateLanEndpoint(endpoint)) return
-        lanRetryAfterMs[machineId] = System.currentTimeMillis() + 30_000L
-        preferredEndpoints.remove(machineId, endpoint)
-    }
+    internal open class HttpFailure(message: String) : IOException(message)
+    private class Rejected(message: String) : HttpFailure(message)
 
-    internal fun onNetworkChanged() {
-        preferredEndpoints.clear()
-        lanRetryAfterMs.clear()
-    }
-
-    internal fun targetsFor(primary: Machine? = MachineStore.active): List<Target> {
-        val now = System.currentTimeMillis()
-        return MachineStore.routeChain(primary).flatMap { m ->
-            val lan = m.endpoints.filter { MachineStore.isPrivateLanEndpoint(it) }
-            val iroh = m.endpoints.filter { IrohTransport.isIrohEndpoint(it) }
-            val other = m.endpoints.filterNot { MachineStore.isPrivateLanEndpoint(it) || IrohTransport.isIrohEndpoint(it) }
-            val pref = preferredEndpoints[m.id]?.takeIf { it in m.endpoints }
-            val allowLanFirst = now >= (lanRetryAfterMs[m.id] ?: 0L)
-            val ordered = when {
-                pref != null && MachineStore.isPrivateLanEndpoint(pref) ->
-                    listOf(pref) + lan.filterNot { it == pref } + iroh + other
-                pref != null && allowLanFirst && lan.isNotEmpty() ->
-                    lan + listOf(pref) + (iroh + other).filterNot { it == pref }
-                pref != null ->
-                    listOf(pref) + (iroh + other).filterNot { it == pref } + lan
-                allowLanFirst ->
-                    lan + iroh + other
-                else ->
-                    iroh + other + lan
-            }
-            ordered.distinct().map { ep -> Target(m, ep) }
-        }
-    }
+    private fun routes() = Routes.current.value ?: throw IOException("No network")
 
     suspend fun probe(machine: Machine): ProbeResult = withContext(Dispatchers.IO) {
         val errors = mutableListOf<String>()
-        for (ep in machine.endpoints) {
+        val routes = routes()
+        for (target in routes.endpoints(machine)) {
+            ensureActive()
+            if (Routes.current.value !== routes) throw IOException("Network changed")
+            val ep = target.endpoint
             try {
                 val isIroh = IrohTransport.isIrohEndpoint(ep)
                 val client = clientFor(
@@ -482,14 +456,14 @@ object Bridge {
                     callTimeoutMs = if (isIroh) 20000L else 8000L
                 )
                 val reqBuilder = Request.Builder().url(IrohTransport.httpUrl(ep, "/api/health"))
+                    .tag(IrohTransport.Attempt::class.java, target.attempt)
                 if (machine.token.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${machine.token}")
-                client.newCall(reqBuilder.build()).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
+                val res = client.newCall(reqBuilder.build()).readResponse { resp ->
                     if (resp.code == 401) throw Rejected("Unauthorized · check pairing token")
-                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-                    val json = JSONObject(raw)
+                    if (!resp.isSuccessful) throw HttpFailure("HTTP ${resp.code}")
+                    val json = JSONObject(resp.body?.string().orEmpty())
                     if (!json.optBoolean("ok", false)) throw Rejected(json.optString("error", "Bridge health failed"))
-                    val res = ProbeResult(
+                    ProbeResult(
                         endpoint = ep,
                         machineId = json.optString("machine_id"),
                         host = json.optString("host"),
@@ -500,14 +474,15 @@ object Bridge {
                         extensions = json.strings("extensions"),
                         lanEndpoints = json.strings("lan_endpoints")
                     )
-                    recordSuccess(machine.id, ep, res.lanEndpoints)
-                    return@withContext res
                 }
+                ensureActive()
+                target.success(res.lanEndpoints)
+                return@withContext res
             } catch (e: Rejected) {
                 throw e
             } catch (e: Exception) {
                 ensureActive()
-                if (IrohTransport.isIrohEndpoint(ep)) IrohTransport.evictEndpoint(ep)
+                if (e is IOException && e !is HttpFailure) target.failed()
                 errors.add("$ep · ${e.message}")
             }
         }
@@ -515,13 +490,39 @@ object Bridge {
     }
 
     private suspend fun <T> request(path: String, configure: Request.Builder.() -> Unit = {},
-                                    read: (JSONObject, String) -> T): T = withContext(Dispatchers.IO) {
-        val targets = targetsFor()
+                                    read: (JSONObject, String) -> T): T =
+        routed(path, configure) { response, host ->
+            if (!response.isSuccessful) {
+                val code = response.code
+                val message = "${path.substringBefore('?')} · HTTP $code"
+                fun failure(detail: String) = if (code in 502..504) HttpFailure(detail) else Rejected(detail)
+                val raw = try { response.body?.string().orEmpty() } catch (e: IOException) {
+                    throw failure("$message · ${e.message}").apply { initCause(e) }
+                }
+                val reason = try { JSONObject(raw).optString("error") } catch (_: org.json.JSONException) { "" }
+                throw failure("$message $reason".trim())
+            }
+            val json = JSONObject(requireNotNull(response.body).string())
+            if (response.request.method == "POST" && !json.optBoolean("ok", true)) {
+                throw Rejected(json.optString("error", "Bridge rejected $path"))
+            }
+            read(json, host)
+        }
+
+    private suspend fun <T> routed(path: String, configure: Request.Builder.() -> Unit,
+                                   primary: Machine? = MachineStore.active,
+                                   irohTimeout: Long = 12000L, readTimeout: Long = 30000L, callTimeout: Long = 75000L,
+                                   read: (Response, String) -> T): T = withContext(Dispatchers.IO) {
+        val routes = routes()
+        val targets = routes.targets(primary)
         if (targets.isEmpty()) throw IOException("No linked machine")
 
         val errors = mutableListOf<String>()
         for ((idx, target) in targets.withIndex()) {
-            val reqBuilder = Request.Builder().url(IrohTransport.httpUrl(target.endpoint, "/api/$path")).apply(configure)
+            ensureActive()
+            if (Routes.current.value !== routes) throw IOException("Network changed")
+            val reqBuilder = Request.Builder().url(IrohTransport.httpUrl(target.endpoint, "/api/$path"))
+                .tag(IrohTransport.Attempt::class.java, target.attempt).apply(configure)
             if (target.machine.token.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer ${target.machine.token}")
             }
@@ -532,8 +533,9 @@ object Bridge {
             val baseClient = clientFor(
                 endpoint = target.endpoint,
                 certSha256 = target.machine.certSha256,
+                readTimeoutMs = readTimeout, callTimeoutMs = callTimeout,
                 connectTimeoutMs = when {
-                    isIroh -> 12000L
+                    isIroh -> irohTimeout
                     isLan && targets.size > 1 -> 1200L
                     idx == 0 && targets.size > 1 -> 1800L
                     else -> 3500L
@@ -544,14 +546,14 @@ object Bridge {
                 it.proceed(it.request())
             }.build()
             try {
-                val res = execute(route, req, path, target.machine.name, read)
+                val res = route.newCall(req).readResponse { read(it, target.machine.name) }
+                ensureActive()
                 val freshLan = (res as? Tree)?.lanEndpoints.orEmpty()
-                recordSuccess(target.machine.id, target.endpoint, freshLan)
+                target.success(freshLan)
                 return@withContext res
             } catch (e: IOException) {
                 ensureActive()
-                if (isIroh) IrohTransport.evictEndpoint(target.endpoint)
-                if (isLan) recordLanFailure(target.machine.id, target.endpoint)
+                if (e !is HttpFailure) target.failed()
                 if (transmitted || e is Rejected) throw e
                 errors.add("${target.machine.name} · ${e.message}")
             }
@@ -559,26 +561,21 @@ object Bridge {
         throw IOException(errors.joinToString(" · "))
     }
 
-    private class Rejected(message: String) : IOException(message)
+    private suspend fun <T> Call.readResponse(read: (Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWith(Result.failure(e))
+                }
 
-    private fun <T> execute(client: OkHttpClient, req: Request, path: String, host: String,
-                            read: (JSONObject, String) -> T): T =
-        client.newCall(req).execute().use {
-            val raw = requireNotNull(it.body).string()
-            if (!it.isSuccessful) {
-                val reason = try { JSONObject(raw).optString("error") } catch (_: org.json.JSONException) { "" }
-                val message = "${path.substringBefore('?')} · HTTP ${it.code} $reason".trim()
-                if (it.code in 502..504) throw IOException(message)
-                throw Rejected(message)
-            }
-            val json = JSONObject(raw)
-            if (req.method == "POST" && !json.optBoolean("ok", true)) {
-                throw Rejected(json.optString("error", "Bridge rejected $path"))
-            }
-            read(json, host)
+                override fun onResponse(call: Call, response: Response) {
+                    continuation.resumeWith(runCatching { response.use(read) })
+                }
+            })
         }
 
-    suspend fun spaces() = request("spaces") { root, host -> root.tree(host) }
+    suspend fun spaces() = request("spaces?compact=1") { root, host -> root.tree(host) }
 
     suspend fun seen(terminal: String, turn: Long) {
         val body = JSONObject().put("terminal", terminal).put("turn", turn)
@@ -747,33 +744,12 @@ object Bridge {
         }
     }
 
-    suspend fun captureMediaBytes(id: String, file: String): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun captureMediaBytes(machine: Machine, id: String, file: String): ByteArray {
         val path = "ext/captures/media?id=${URLEncoder.encode(id, "UTF-8")}&file=${URLEncoder.encode(file, "UTF-8")}"
-        val targets = targetsFor()
-        if (targets.isEmpty()) throw IOException("No linked machine")
-        var lastErr: Exception? = null
-        for (target in targets) {
-            try {
-                val isIroh = IrohTransport.isIrohEndpoint(target.endpoint)
-                val client = clientFor(
-                    endpoint = target.endpoint,
-                    certSha256 = target.machine.certSha256,
-                    connectTimeoutMs = if (isIroh) 15000L else 4000L,
-                    readTimeoutMs = 15000L,
-                    callTimeoutMs = 25000L
-                )
-                val rb = Request.Builder().url(IrohTransport.httpUrl(target.endpoint, "/api/$path"))
-                if (target.machine.token.isNotBlank()) rb.header("Authorization", "Bearer ${target.machine.token}")
-                client.newCall(rb.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-                    return@withContext requireNotNull(resp.body).bytes()
-                }
-            } catch (e: Exception) {
-                ensureActive()
-                lastErr = e
-            }
+        return routed(path, {}, primary = machine, irohTimeout = 15000L, readTimeout = 15000L, callTimeout = 25000L) { response, _ ->
+            if (!response.isSuccessful) throw HttpFailure("Media · HTTP ${response.code}")
+            requireNotNull(response.body).bytes()
         }
-        throw lastErr ?: IOException("Media unavailable")
     }
 
     suspend fun apk(): BuildInfo = withContext(Dispatchers.IO) {

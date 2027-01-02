@@ -44,8 +44,12 @@ import org.commonmark.node.*
 import org.commonmark.node.Heading as MdHeading
 import org.commonmark.node.Text as MdText
 import org.commonmark.parser.Parser
+import org.commonmark.parser.IncludeSourceSpans
 
 private val parser = Parser.builder().extensions(listOf(TablesExtension.create())).build()
+private val replyParser = Parser.builder().extensions(listOf(TablesExtension.create()))
+    .includeSourceSpans(IncludeSourceSpans.BLOCKS).build()
+internal fun replyBlocks(text: String) = replyParser.parse(text).children()
 private fun Node.children() = generateSequence(firstChild) { it.next }.toList()
 fun documentBlocks(text: String) = parser.parse(text).children()
 

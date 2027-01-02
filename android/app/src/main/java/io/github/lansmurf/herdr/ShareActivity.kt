@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.util.Log
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
@@ -39,6 +41,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -117,12 +122,34 @@ class ShareActivity : ComponentActivity() {
                 ?: @Suppress("DEPRECATION")
                 intent?.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.firstOrNull()
         }
-        val attachment = sharedStream?.let { copySharedUri(it) }
         val autoSaveCold = intent?.getStringExtra(Intent.EXTRA_SHORTCUT_ID) == ShareShortcuts.COLD_STORAGE_ID
         if (autoSaveCold) ShareShortcuts.reportUsed(this)
 
         setContent {
             MaterialTheme(colorScheme = sharePalette) {
+                var attachment by remember { mutableStateOf<Attachment?>(null) }
+                if (sharedStream != null) {
+                    LaunchedEffect(sharedStream) {
+                        var copied: Attachment? = null
+                        try {
+                            withContext(Dispatchers.IO) { copied = copySharedUri(sharedStream) }
+                            attachment = copied
+                            awaitCancellation()
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) {
+                            Toast.makeText(this@ShareActivity, "Could not copy attachment: ${e.message}", Toast.LENGTH_LONG).show()
+                            finish()
+                        } finally {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                copied?.file?.delete()
+                            }
+                        }
+                    }
+                    if (attachment == null) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                        return@MaterialTheme
+                    }
+                }
                 ShareOverlay(
                     sharedText = sharedText,
                     sharedSubject = sharedSubject,
@@ -130,7 +157,6 @@ class ShareActivity : ComponentActivity() {
                     autoSaveCold = autoSaveCold,
                     done = { msg ->
                         if (msg != null) Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                        attachment?.file?.delete()
                         finish()
                     }
                 )
@@ -138,28 +164,29 @@ class ShareActivity : ComponentActivity() {
         }
     }
 
-    private fun copySharedUri(uri: Uri): Attachment? {
-        return try {
-            val mime = contentResolver.getType(uri) ?: "image/jpeg"
-            var name = "shared.jpg"
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val n = c.getString(0)
-                    if (!n.isNullOrBlank()) name = n
-                }
+    private fun copySharedUri(uri: Uri): Attachment {
+        val mime = contentResolver.getType(uri) ?: "image/jpeg"
+        var name = "shared.jpg"
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val n = c.getString(0)
+                if (!n.isNullOrBlank()) name = n
             }
-            val ext = name.substringAfterLast('.', "").takeIf { it.length in 2..5 } ?: when {
-                mime.contains("png") -> "png"
-                mime.contains("webp") -> "webp"
-                else -> "jpg"
-            }
-            val out = File.createTempFile("herdr-share-", ".$ext", cacheDir)
-            contentResolver.openInputStream(uri)?.use { input ->
+        }
+        val ext = name.substringAfterLast('.', "").takeIf { it.length in 2..5 } ?: when {
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            else -> "jpg"
+        }
+        val out = File.createTempFile("herdr-share-", ".$ext", cacheDir)
+        try {
+            requireNotNull(contentResolver.openInputStream(uri)) { "Cannot open shared file" }.use { input ->
                 out.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            Attachment(out, name, out.length(), mime)
-        } catch (_: Exception) {
-            null
+            }
+            return Attachment(out, name, out.length(), mime)
+        } catch (e: Exception) {
+            out.delete()
+            throw e
         }
     }
 }
@@ -181,10 +208,16 @@ private fun ShareOverlay(
     var busy by remember { mutableStateOf(autoSaveCold && activeMachine != null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val previewBitmap = remember(attachment) {
-        attachment?.file?.let { f ->
-            try { BitmapFactory.decodeFile(f.absolutePath) } catch (_: Exception) { null }
-        }
+    val width = LocalContext.current.resources.displayMetrics.widthPixels
+    var previewBitmap by remember(attachment, width) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(attachment, width, autoSaveCold) {
+        if (attachment == null || autoSaveCold) return@LaunchedEffect
+        try {
+            previewBitmap = withContext(Dispatchers.IO) {
+                decodePreview(ImageDecoder.createSource(attachment.file), width)
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Log.w("Herdr", "Share preview failed", e) }
     }
 
     val combinedText = listOf(sharedSubject, sharedText).filter { it.isNotBlank() }.distinct().joinToString("\n")
@@ -257,9 +290,9 @@ private fun ShareOverlay(
                         Text("Close")
                     }
                 } else {
-                    if (previewBitmap != null) {
+                    previewBitmap?.let { preview ->
                         Image(
-                            bitmap = previewBitmap.asImageBitmap(),
+                            bitmap = preview.asImageBitmap(),
                             contentDescription = "Shared image",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp)

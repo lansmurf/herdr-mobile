@@ -60,11 +60,18 @@ class Updater(app: Application) : AndroidViewModel(app) {
         checkBuild(next)
     }
 
+    private var nextAutomaticCheck = 0L
+
+    fun checkAutomatically() {
+        if (android.os.SystemClock.elapsedRealtime() >= nextAutomaticCheck) checkBuild()
+    }
+
     fun checkBuild(latest: BuildInfo? = null) {
         if (progress != null || checking?.isActive == true) {
             if (latest != null) announced = latest
             return
         }
+        if (latest == null) nextAutomaticCheck = android.os.SystemClock.elapsedRealtime() + 15 * 60_000L
         val app = getApplication<Application>()
         checking = viewModelScope.launch {
             try {

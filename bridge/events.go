@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -48,8 +49,9 @@ type subscription struct {
 	spaces, transcript, apk signal
 }
 type hub struct {
-	mu      sync.Mutex
-	clients map[*subscription]bool
+	mu           sync.Mutex
+	clients      map[*subscription]bool
+	boardVersion atomic.Uint64
 }
 
 func (h *hub) subscribe(term string) (*subscription, func()) {
@@ -61,6 +63,10 @@ func (h *hub) subscribe(term string) (*subscription, func()) {
 	h.clients[s] = true
 	h.mu.Unlock()
 	return s, func() { h.mu.Lock(); delete(h.clients, s); h.mu.Unlock() }
+}
+func (h *hub) boardsChanged(term string) {
+	h.boardVersion.Add(1)
+	h.publish(term, true)
 }
 func (h *hub) publish(term string, spaces bool) {
 	h.mu.Lock()
@@ -183,7 +189,7 @@ func (l *local) watchLocal(ctx context.Context, h *hub, _ bool) {
 			}
 		case <-db:
 			db = nil
-			h.publish("*", true)
+			h.boardsChanged("*")
 		case <-apk:
 			apk = nil
 			h.publish("apk", false)
@@ -193,8 +199,8 @@ func (l *local) watchLocal(ctx context.Context, h *hub, _ bool) {
 
 type layoutSpace struct {
 	ID, Name, Folder string
-	Active   bool
-	Tabs     []struct {
+	Active           bool
+	Tabs             []struct {
 		ID, Name  string
 		Terminals []struct{ Terminal, App string }
 	}
@@ -208,27 +214,28 @@ type view struct {
 	readError error
 }
 type snapshot struct {
-	terms  map[string]view
-	spaces []layoutSpace
-	online bool
+	terms    map[string]view
+	spaces   []layoutSpace
+	online   bool
+	machines []string
 }
 type mac struct {
 	*local
-	id                     *identity
-	iroh                   *bool
-	tlsPort                string
-	home, hc, app          string
-	hub                    hub
-	mu                     sync.RWMutex
-	state                  snapshot
-	refresh                chan terminal
-	turns                  sync.Map
+	id            *identity
+	iroh          *bool
+	tlsPort       string
+	home, hc, app string
+	hub           hub
+	mu            sync.RWMutex
+	state         snapshot
+	refresh       chan terminal
+	turns         sync.Map
 }
 
 func (m *mac) snapshot() snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return snapshot{maps.Clone(m.state.terms), m.state.spaces, m.state.online}
+	return snapshot{maps.Clone(m.state.terms), m.state.spaces, m.state.online, m.state.machines}
 }
 func (m *mac) layout(ctx context.Context) ([]layoutSpace, error) {
 	b, err := command(ctx, 4, m.app, "ls")
@@ -379,6 +386,7 @@ type worker struct {
 func (m *mac) run(ctx context.Context) {
 	events := make(chan event, 64)
 	go m.listen(ctx, events)
+	go m.watchMachines(ctx)
 	workers := map[string]worker{}
 	var batch <-chan time.Time
 	pending := map[string]terminal{}
