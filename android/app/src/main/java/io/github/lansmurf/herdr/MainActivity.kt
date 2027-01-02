@@ -503,6 +503,7 @@ private fun Herdr(
                 when (event) {
                     is Event.Spaces -> {
                         nav.tree.accept(event.tree)
+                        ShareShortcuts.sync(context, event.tree.hasCapturesExtension)
                         if (!event.tree.hasTasksExtension && !event.tree.hasCapturesExtension) nav.showTasks = false
                         else if (nav.showTasks) {
                             if (nav.showCold && event.tree.hasCapturesExtension) launch { nav.captures.load { Bridge.captures() } }

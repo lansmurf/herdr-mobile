@@ -28,8 +28,9 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="herdr" android:host="pair"/>
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
         </activity>
-        <activity android:name=".ShareActivity" android:exported="true"
+        <activity android:name=".ShareActivity" android:label="Herdr" android:exported="true"
             android:theme="@style/ShareOverlayTheme"
             android:excludeFromRecents="true"
             android:taskAffinity=""
@@ -37,10 +38,15 @@
             <intent-filter>
                 <action android:name="android.intent.action.SEND"/>
                 <category android:name="android.intent.category.DEFAULT"/>
-                <data android:mimeType="text/plain"/>
+                <data android:mimeType="text/*"/>
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="image/*"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <data android:mimeType="image/*"/>
             </intent-filter>

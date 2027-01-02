@@ -2,8 +2,13 @@
 
 package io.github.lansmurf.herdr
 
+import android.app.Person
+import android.content.Context
 import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.graphics.BitmapFactory
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -51,6 +56,48 @@ private val sharePalette = darkColorScheme(
     outline = Dim, outlineVariant = Line, error = Paper, surfaceTint = Ink
 )
 
+object ShareShortcuts {
+    const val COLD_STORAGE_ID = "herdr_cold_storage"
+    private const val SHARE_CATEGORY = "io.github.lansmurf.herdr.category.SHARE_TARGET"
+    @Volatile private var lastSynced: Boolean? = null
+
+    fun sync(context: Context, capturesEnabled: Boolean) {
+        if (lastSynced == capturesEnabled) return
+        val mgr = context.getSystemService(ShortcutManager::class.java) ?: return
+        try {
+            if (!capturesEnabled) {
+                mgr.removeDynamicShortcuts(listOf(COLD_STORAGE_ID))
+                lastSynced = false
+                return
+            }
+            val person = Person.Builder()
+                .setName("Cold Storage")
+                .setIcon(Icon.createWithResource(context, R.mipmap.ic_launcher))
+                .build()
+            val shortcut = ShortcutInfo.Builder(context, COLD_STORAGE_ID)
+                .setShortLabel("Cold Storage")
+                .setLongLabel("Save to Cold Storage")
+                .setIcon(Icon.createWithResource(context, R.mipmap.ic_launcher))
+                .setIntent(Intent(Intent.ACTION_DEFAULT))
+                .setLongLived(true)
+                .setCategories(setOf(SHARE_CATEGORY))
+                .setPerson(person)
+                .setRank(0)
+                .build()
+            mgr.pushDynamicShortcut(shortcut)
+            lastSynced = true
+        } catch (_: Exception) {
+        }
+    }
+
+    fun reportUsed(context: Context) {
+        try {
+            context.getSystemService(ShortcutManager::class.java)?.reportShortcutUsed(COLD_STORAGE_ID)
+        } catch (_: Exception) {
+        }
+    }
+}
+
 class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,11 +110,16 @@ class ShareActivity : ComponentActivity() {
         val sharedSubject = intent?.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
         val sharedStream: Uri? = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                ?: intent?.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)?.firstOrNull()
         } else {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra(Intent.EXTRA_STREAM)
+                ?: @Suppress("DEPRECATION")
+                intent?.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.firstOrNull()
         }
         val attachment = sharedStream?.let { copySharedUri(it) }
+        val autoSaveCold = intent?.getStringExtra(Intent.EXTRA_SHORTCUT_ID) == ShareShortcuts.COLD_STORAGE_ID
+        if (autoSaveCold) ShareShortcuts.reportUsed(this)
 
         setContent {
             MaterialTheme(colorScheme = sharePalette) {
@@ -75,6 +127,7 @@ class ShareActivity : ComponentActivity() {
                     sharedText = sharedText,
                     sharedSubject = sharedSubject,
                     attachment = attachment,
+                    autoSaveCold = autoSaveCold,
                     done = { msg ->
                         if (msg != null) Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                         attachment?.file?.delete()
@@ -116,15 +169,16 @@ private fun ShareOverlay(
     sharedText: String,
     sharedSubject: String,
     attachment: Attachment?,
+    autoSaveCold: Boolean = false,
     done: (String?) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val activeMachine = MachineStore.active
     var note by remember { mutableStateOf("") }
     var tree by remember { mutableStateOf<Tree?>(null) }
-    var loadingTree by remember { mutableStateOf(activeMachine != null) }
+    var loadingTree by remember { mutableStateOf(activeMachine != null && !autoSaveCold) }
     var peerPickerOpen by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(autoSaveCold && activeMachine != null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val previewBitmap = remember(attachment) {
@@ -133,8 +187,29 @@ private fun ShareOverlay(
         }
     }
 
-    LaunchedEffect(activeMachine?.id) {
-        if (activeMachine == null) return@LaunchedEffect
+    val combinedText = listOf(sharedSubject, sharedText).filter { it.isNotBlank() }.distinct().joinToString("\n")
+
+    LaunchedEffect(autoSaveCold, activeMachine?.id) {
+        if (!autoSaveCold || activeMachine == null) return@LaunchedEffect
+        if (combinedText.isBlank() && attachment == null) {
+            busy = false
+            return@LaunchedEffect
+        }
+        busy = true
+        error = null
+        try {
+            Bridge.captureAdd(text = combinedText, note = "", image = attachment)
+            done("Saved to cold storage")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Save failed"
+            busy = false
+        }
+    }
+
+    LaunchedEffect(activeMachine?.id, autoSaveCold) {
+        if (activeMachine == null || autoSaveCold) return@LaunchedEffect
         loadingTree = true
         try {
             tree = withContext(Dispatchers.IO) { Bridge.spaces() }
@@ -149,7 +224,6 @@ private fun ShareOverlay(
     }
 
     val capturesSupported = tree?.hasCapturesExtension ?: true
-    val combinedText = listOf(sharedSubject, sharedText).filter { it.isNotBlank() }.distinct().joinToString("\n")
 
     Box(Modifier.fillMaxSize()) {
         ModalBottomSheet(
