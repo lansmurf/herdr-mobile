@@ -240,6 +240,7 @@ private enum class AgentChoice(val id: String, val label: String) {
     Neon("neon", "Neon"),
     Astra("astra", "Astra"),
     Claude("claude", "Claude"),
+    Pi("pi", "Pi"),
 }
 
 @Composable

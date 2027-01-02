@@ -22,6 +22,12 @@ func TestTranscriptFormats(t *testing.T) {
 			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ask"}]}}`,
 			`{"type":"response_item","payload":{"type":"function_call","name":"read"}}`,
 			`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}`},
+		"pi": {
+			`{"type":"message","id":"sys1","message":{"role":"system","content":"prompt"}}`,
+			`{"type":"message","id":"u1","timestamp":"2027-01-02T00:03:26Z","message":{"role":"user","content":[{"type":"text","text":"ask"}]}}`,
+			`{"type":"message","id":"a1","timestamp":"2027-01-02T00:03:30Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"toolCall","name":"read","arguments":{}}]}}`,
+			`{"type":"message","id":"tr1","message":{"role":"toolResult","toolName":"read","content":[{"type":"text","text":"hide"}]}}`,
+			`{"type":"message","id":"a2","timestamp":"2027-01-02T00:03:35Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"done"},{"type":"text","text":"answer"}]}}`},
 	} {
 		var j journal
 		for _, line := range lines {

@@ -129,6 +129,33 @@ object MachineStore {
         return if (fb != null && fb.id != head.id) listOf(head, fb) else listOf(head)
     }
 
+    fun isPrivateLanEndpoint(url: String): Boolean {
+        if (!url.startsWith("https://", ignoreCase = true)) return false
+        val host = Uri.parse(url).host.orEmpty()
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        if (parts[2].toIntOrNull() == null || parts[3].toIntOrNull() == null) return false
+        return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31)
+    }
+
+    fun updateLanEndpoints(machineId: String, freshLan: List<String>) {
+        val cleanLan = freshLan.map { it.trim().trimEnd('/') }.filter { isPrivateLanEndpoint(it) }.distinct()
+        if (cleanLan.isEmpty()) return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            val idx = machines.indexOfFirst { it.id == machineId }
+            if (idx < 0) return@post
+            val cur = machines[idx]
+            val nonLan = cur.endpoints.filterNot { isPrivateLanEndpoint(it) }
+            val merged = (cleanLan + nonLan).distinct()
+            if (merged != cur.endpoints) {
+                machines[idx] = cur.copy(endpoints = merged)
+                save()
+            }
+        }
+    }
+
     fun parsePairingUri(raw: String): Machine? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null

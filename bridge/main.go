@@ -202,10 +202,12 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 	} else {
 		hc := executable("hc", filepath.Join(home, ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc")
 		app := executable("herdr-app", filepath.Join(home, ".local/bin/herdr-app"), "/Applications/Herdr.app/Contents/MacOS/herdr-app")
+		_, tlsPort, _ := net.SplitHostPort(*tlsAddr)
 		m := &mac{
 			local:   l,
 			id:      id,
 			iroh:    &irohEnabled,
+			tlsPort: first(tlsPort, "8444"),
 			home:    home,
 			hc:      hc,
 			app:     app,

@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        IrohTransport.onForeground()
         ReplyWatches.resume(this)
     }
 
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         IrohTransport.init(applicationContext)
         MachineStore.init(this)
+        if (MachineStore.machines.any { it.hasIroh }) IrohTransport.warmup()
         if (savedInstanceState == null) handleIntent(intent)
         val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
@@ -333,8 +335,18 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         if (peer?.terminal != next.terminal) {
             val fresh = Resource<Transcript>()
             val key = "${MachineStore.activeId.orEmpty()}:${next.terminal}"
-            threadCache[key]?.let { fresh.accept(it) }
+            val cached = threadCache[key]
+            cached?.let { fresh.accept(it) }
             thread = fresh
+            if (cached == null) {
+                viewModelScope.launch {
+                    try {
+                        val loaded = Bridge.transcript(next.terminal)
+                        cacheThread(next.terminal, loaded)
+                        if (peer?.terminal == next.terminal && fresh.value == null) fresh.accept(loaded)
+                    } catch (_: Exception) {}
+                }
+            }
         }
         peer = next
     }

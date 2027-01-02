@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -125,6 +126,16 @@ type space struct {
 	Blocked int    `json:"blocked_count"`
 	Waiting int    `json:"waiting_count"`
 	Tabs    []peer `json:"tabs"`
+}
+
+func (m *mac) lanEndpoints() []string {
+	port := first(m.tlsPort, "8444")
+	ips := lanIPs()
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, "https://"+net.JoinHostPort(ip.String(), port))
+	}
+	return out
 }
 
 func (m *mac) spaces(ctx context.Context) (object, error) {
@@ -257,7 +268,7 @@ func (m *mac) spaces(ctx context.Context) (object, error) {
 		}
 		return cmp.Or(cmp.Compare(rank[b.Status], rank[a.Status]), cmp.Compare(b.MS, a.MS), cmp.Compare(a.Space, b.Space), cmp.Compare(a.Name, b.Name))
 	})
-	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": m.hcMachines(ctx), "extensions": m.extensions()}, nil
+	return object{"host": m.id.Name, "online": s.online, "at": now(), "waiting": questions, "spaces": spaces, "peers": peers, "hc_machines": m.hcMachines(ctx), "extensions": m.extensions(), "lan_endpoints": m.lanEndpoints()}, nil
 }
 func (m *mac) transcript(ctx context.Context, a string, limit int) (object, error) {
 	m.mu.RLock()
@@ -427,7 +438,7 @@ func (m *mac) api(mux *http.ServeMux) {
 			if irohOn && m.id != nil {
 				irohID = m.id.IrohID
 			}
-			reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "iroh": irohOn, "iroh_id": irohID, "ctx": m.db != nil, "extensions": m.extensions()})
+			reply(w, 200, object{"ok": true, "machine_id": m.id.MachineID, "host": m.id.Name, "mode": "direct", "quic": true, "iroh": irohOn, "iroh_id": irohID, "ctx": m.db != nil, "extensions": m.extensions(), "lan_endpoints": m.lanEndpoints()})
 		})
 		mux.HandleFunc("GET "+prefix+"spaces", func(w http.ResponseWriter, r *http.Request) { data, err := m.spaces(r.Context()); result(w, data, err) })
 		mux.HandleFunc("GET "+prefix+"transcript", func(w http.ResponseWriter, r *http.Request) {

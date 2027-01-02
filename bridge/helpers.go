@@ -308,6 +308,8 @@ func agentLaunch(agent string) ([]string, string, error) {
 		return []string{"codex", "--no-daemon", "--dangerously-bypass-hook-trust"}, "codex", nil
 	case "claude", "opus", "claude-code":
 		return []string{"claude", "--dangerously-skip-permissions"}, "claude-code", nil
+	case "pi":
+		return []string{"pi"}, "pi", nil
 	default:
 		return nil, "", fmt.Errorf("unknown agent: %s", agent)
 	}

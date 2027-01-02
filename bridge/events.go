@@ -214,14 +214,15 @@ type snapshot struct {
 }
 type mac struct {
 	*local
-	id            *identity
-	iroh          *bool
-	home, hc, app string
-	hub           hub
-	mu            sync.RWMutex
-	state         snapshot
-	refresh       chan terminal
-	turns         sync.Map
+	id                     *identity
+	iroh                   *bool
+	tlsPort                string
+	home, hc, app          string
+	hub                    hub
+	mu                     sync.RWMutex
+	state                  snapshot
+	refresh                chan terminal
+	turns                  sync.Map
 }
 
 func (m *mac) snapshot() snapshot {
@@ -282,6 +283,7 @@ func (e event) apply(t terminal) terminal {
 }
 func (m *mac) listen(ctx context.Context, events chan<- event) {
 	backoff := time.Second
+	missed := 0
 	for ctx.Err() == nil {
 		cmd := exec.CommandContext(ctx, m.hc, "events")
 		cmd.Stderr = os.Stderr
@@ -289,6 +291,7 @@ func (m *mac) listen(ctx context.Context, events chan<- event) {
 		if err == nil {
 			err = cmd.Start()
 		}
+		isMissed := false
 		if err == nil {
 			scanner := bufio.NewScanner(pipe)
 			scanner.Buffer(nil, 64<<20)
@@ -299,11 +302,13 @@ func (m *mac) listen(ctx context.Context, events chan<- event) {
 					break
 				}
 				if e.Method == "missed" || e.Params.Type == "missed" {
+					isMissed = true
 					err = errors.New("missed events")
 					break
 				}
 				if e.Terminals != nil {
 					backoff = time.Second
+					missed = 0
 				}
 				switch e.Params.Type {
 				case "title", "screen", "output", "resize", "size", "doc", "keep":
@@ -325,6 +330,16 @@ func (m *mac) listen(ctx context.Context, events chan<- event) {
 		}
 		if ctx.Err() != nil {
 			return
+		}
+		if isMissed && missed < 2 {
+			missed++
+			log.Printf("hc events missed; fast-reconnecting without offline flash")
+			select {
+			case <-time.After(150 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			}
+			continue
 		}
 		log.Printf("hc events ended: %v, reconnecting in %s", err, backoff)
 		select {
@@ -577,6 +592,16 @@ func (m *mac) monitor(ctx context.Context, a string, updates signal) {
 				kind = v.kind()
 				path = ""
 				j = journal{}
+			}
+			if kind == "pi" && path != "" && v.StatusMS > 0 && j.info != nil && v.StatusMS-j.info.ModTime().UnixMilli() > 5000 {
+				if fresh, err := resolve(ctx, m.home, v.terminal); err == nil && fresh != "" && fresh != path {
+					if stop != nil {
+						stop()
+					}
+					path = fresh
+					j = journal{}
+					stop = startWatch(ctx, path, files)
+				}
 			}
 			if path == "" {
 				var err error

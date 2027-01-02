@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const keepalive = 25 * time.Second
+const keepalive = 15 * time.Second
 
 type stream struct {
 	w       http.ResponseWriter

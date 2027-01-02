@@ -56,6 +56,7 @@ object IrohTransport {
     private var endpoint: Endpoint? = null
 
     private val connections = ConcurrentHashMap<String, Connection>()
+    private val lastActivityMs = ConcurrentHashMap<String, Long>()
     private val connectMutexes = ConcurrentHashMap<String, Mutex>()
     private val baseClients = ConcurrentHashMap<String, OkHttpClient>()
 
@@ -86,6 +87,28 @@ object IrohTransport {
     fun httpUrl(endpointUrl: String, pathAndQuery: String): String =
         if (isIrohEndpoint(endpointUrl)) "http://$INTERNAL_HOST$pathAndQuery"
         else "$endpointUrl$pathAndQuery"
+
+    fun warmup() {
+        transportScope.launch {
+            runCatching { getEndpoint() }
+        }
+    }
+
+    fun onForeground() {
+        val now = System.currentTimeMillis()
+        for ((id, conn) in connections.entries.toList()) {
+            val last = lastActivityMs[id] ?: 0L
+            if (conn.closeReason() != null || now - last > 20_000L) {
+                evict(id, conn)
+            }
+        }
+        onNetworkChanged()
+    }
+
+    fun evictEndpoint(endpointUrl: String) {
+        val id = parseEndpointId(endpointUrl) ?: return
+        connections[id]?.let { evict(id, it) }
+    }
 
     fun onNetworkChanged() {
         val ep = endpoint ?: return
@@ -133,7 +156,7 @@ object IrohTransport {
             builder.applyN0()
             val bound = builder.bind()
             // Wait briefly for home relay bootstrap so first dial via pkarr/DNS succeeds cleanly.
-            withTimeoutOrNull(4000L) { bound.online() }
+            withTimeoutOrNull(2500L) { bound.online() }
             endpoint = bound
             bound
         }
@@ -143,7 +166,9 @@ object IrohTransport {
         connections[endpointId]?.let { existing ->
             if (existing.closeReason() == null) {
                 try {
-                    return existing.openBi()
+                    val bi = existing.openBi()
+                    lastActivityMs[endpointId] = System.currentTimeMillis()
+                    return bi
                 } catch (_: Exception) {
                     evict(endpointId, existing)
                 }
@@ -161,14 +186,17 @@ object IrohTransport {
             val ep = getEndpoint()
             val epId = EndpointId.fromString(endpointId)
             val addr = EndpointAddr(epId, null, emptyList())
-            val timeout = if (connectTimeoutMs > 0L) connectTimeoutMs else 15000L
+            val timeout = if (connectTimeoutMs > 0L) connectTimeoutMs else 12000L
             val fresh = withTimeout(timeout) { ep.connect(addr, ALPN) }
             connections[endpointId] = fresh
+            lastActivityMs[endpointId] = System.currentTimeMillis()
             fresh
         }
 
         return try {
-            conn.openBi()
+            val bi = conn.openBi()
+            lastActivityMs[endpointId] = System.currentTimeMillis()
+            bi
         } catch (e: Exception) {
             evict(endpointId, conn)
             throw e
@@ -177,6 +205,7 @@ object IrohTransport {
 
     private fun evict(endpointId: String, conn: Connection) {
         if (connections.remove(endpointId, conn)) {
+            lastActivityMs.remove(endpointId)
             transportScope.launch { runCatching { conn.close() } }
         }
     }
@@ -342,6 +371,7 @@ object IrohTransport {
                     eof = true
                     return -1
                 }
+                lastActivityMs[endpointId] = System.currentTimeMillis()
                 val take = minOf(len, chunk.size)
                 System.arraycopy(chunk, 0, b, off, take)
                 if (take < chunk.size) {

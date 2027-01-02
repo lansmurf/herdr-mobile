@@ -165,7 +165,8 @@ data class Tree(val host: String, val online: Boolean, val offlineReason: String
                 val waiting: List<Question>, val spaces: List<String>, val peers: List<Peer>,
                 val spaceInfos: List<SpaceInfo> = emptyList(),
                 val hcMachines: List<String> = emptyList(),
-                val extensions: List<String> = emptyList()) {
+                val extensions: List<String> = emptyList(),
+                val lanEndpoints: List<String> = emptyList()) {
     fun peer(terminal: String) = peers.find { it.terminal == terminal }
     val hasTasksExtension get() = "tasks" in extensions
     val hasCapturesExtension get() = "captures" in extensions
@@ -187,7 +188,8 @@ data class ProbeResult(
     val hasCtx: Boolean,
     val iroh: Boolean = false,
     val irohId: String = "",
-    val extensions: List<String> = emptyList()
+    val extensions: List<String> = emptyList(),
+    val lanEndpoints: List<String> = emptyList()
 )
 
 private fun <T> JSONArray.objects(read: (JSONObject) -> T) = List(length()) { read(getJSONObject(it)) }
@@ -228,7 +230,8 @@ internal fun JSONObject.tree(host: String): Tree {
         optJSONArray("peers")?.objects { it.peer() }.orEmpty(),
         spaceInfos.distinctBy { it.name },
         strings("hc_machines"),
-        strings("extensions")
+        strings("extensions"),
+        strings("lan_endpoints")
     )
 }
 
@@ -418,8 +421,53 @@ object Bridge {
 
     internal data class Target(val machine: Machine, val endpoint: String)
 
-    internal fun targetsFor(primary: Machine? = MachineStore.active): List<Target> =
-        MachineStore.routeChain(primary).flatMap { m -> m.endpoints.map { ep -> Target(m, ep) } }
+    private val preferredEndpoints = ConcurrentHashMap<String, String>()
+    private val lanRetryAfterMs = ConcurrentHashMap<String, Long>()
+
+    internal fun recordSuccess(machineId: String, endpoint: String, lanEndpoints: List<String> = emptyList()) {
+        preferredEndpoints[machineId] = endpoint
+        if (MachineStore.isPrivateLanEndpoint(endpoint)) {
+            lanRetryAfterMs.remove(machineId)
+        }
+        if (lanEndpoints.isNotEmpty()) {
+            MachineStore.updateLanEndpoints(machineId, lanEndpoints)
+        }
+    }
+
+    internal fun recordLanFailure(machineId: String, endpoint: String) {
+        if (!MachineStore.isPrivateLanEndpoint(endpoint)) return
+        lanRetryAfterMs[machineId] = System.currentTimeMillis() + 30_000L
+        preferredEndpoints.remove(machineId, endpoint)
+    }
+
+    internal fun onNetworkChanged() {
+        preferredEndpoints.clear()
+        lanRetryAfterMs.clear()
+    }
+
+    internal fun targetsFor(primary: Machine? = MachineStore.active): List<Target> {
+        val now = System.currentTimeMillis()
+        return MachineStore.routeChain(primary).flatMap { m ->
+            val lan = m.endpoints.filter { MachineStore.isPrivateLanEndpoint(it) }
+            val iroh = m.endpoints.filter { IrohTransport.isIrohEndpoint(it) }
+            val other = m.endpoints.filterNot { MachineStore.isPrivateLanEndpoint(it) || IrohTransport.isIrohEndpoint(it) }
+            val pref = preferredEndpoints[m.id]?.takeIf { it in m.endpoints }
+            val allowLanFirst = now >= (lanRetryAfterMs[m.id] ?: 0L)
+            val ordered = when {
+                pref != null && MachineStore.isPrivateLanEndpoint(pref) ->
+                    listOf(pref) + lan.filterNot { it == pref } + iroh + other
+                pref != null && allowLanFirst && lan.isNotEmpty() ->
+                    lan + listOf(pref) + (iroh + other).filterNot { it == pref }
+                pref != null ->
+                    listOf(pref) + (iroh + other).filterNot { it == pref } + lan
+                allowLanFirst ->
+                    lan + iroh + other
+                else ->
+                    iroh + other + lan
+            }
+            ordered.distinct().map { ep -> Target(m, ep) }
+        }
+    }
 
     suspend fun probe(machine: Machine): ProbeResult = withContext(Dispatchers.IO) {
         val errors = mutableListOf<String>()
@@ -429,9 +477,9 @@ object Bridge {
                 val client = clientFor(
                     endpoint = ep,
                     certSha256 = machine.certSha256,
-                    connectTimeoutMs = if (isIroh) 15000L else 4000L,
-                    readTimeoutMs = if (isIroh) 15000L else 8000L,
-                    callTimeoutMs = if (isIroh) 25000L else 12000L
+                    connectTimeoutMs = if (isIroh) 12000L else 2500L,
+                    readTimeoutMs = if (isIroh) 12000L else 5000L,
+                    callTimeoutMs = if (isIroh) 20000L else 8000L
                 )
                 val reqBuilder = Request.Builder().url(IrohTransport.httpUrl(ep, "/api/health"))
                 if (machine.token.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${machine.token}")
@@ -441,7 +489,7 @@ object Bridge {
                     if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                     val json = JSONObject(raw)
                     if (!json.optBoolean("ok", false)) throw Rejected(json.optString("error", "Bridge health failed"))
-                    return@withContext ProbeResult(
+                    val res = ProbeResult(
                         endpoint = ep,
                         machineId = json.optString("machine_id"),
                         host = json.optString("host"),
@@ -449,13 +497,17 @@ object Bridge {
                         hasCtx = json.optBoolean("ctx", false),
                         iroh = json.optBoolean("iroh", false),
                         irohId = json.optString("iroh_id"),
-                        extensions = json.strings("extensions")
+                        extensions = json.strings("extensions"),
+                        lanEndpoints = json.strings("lan_endpoints")
                     )
+                    recordSuccess(machine.id, ep, res.lanEndpoints)
+                    return@withContext res
                 }
             } catch (e: Rejected) {
                 throw e
             } catch (e: Exception) {
                 ensureActive()
+                if (IrohTransport.isIrohEndpoint(ep)) IrohTransport.evictEndpoint(ep)
                 errors.add("$ep · ${e.message}")
             }
         }
@@ -476,13 +528,15 @@ object Bridge {
             val req = reqBuilder.build()
             var transmitted = false
             val isIroh = IrohTransport.isIrohEndpoint(target.endpoint)
+            val isLan = MachineStore.isPrivateLanEndpoint(target.endpoint)
             val baseClient = clientFor(
                 endpoint = target.endpoint,
                 certSha256 = target.machine.certSha256,
                 connectTimeoutMs = when {
-                    isIroh -> 15000L
-                    idx == 0 && targets.size > 1 -> 2000L
-                    else -> 5000L
+                    isIroh -> 12000L
+                    isLan && targets.size > 1 -> 1200L
+                    idx == 0 && targets.size > 1 -> 1800L
+                    else -> 3500L
                 }
             )
             val route = if (req.method == "GET") baseClient else baseClient.newBuilder().addNetworkInterceptor {
@@ -490,9 +544,14 @@ object Bridge {
                 it.proceed(it.request())
             }.build()
             try {
-                return@withContext execute(route, req, path, target.machine.name, read)
+                val res = execute(route, req, path, target.machine.name, read)
+                val freshLan = (res as? Tree)?.lanEndpoints.orEmpty()
+                recordSuccess(target.machine.id, target.endpoint, freshLan)
+                return@withContext res
             } catch (e: IOException) {
                 ensureActive()
+                if (isIroh) IrohTransport.evictEndpoint(target.endpoint)
+                if (isLan) recordLanFailure(target.machine.id, target.endpoint)
                 if (transmitted || e is Rejected) throw e
                 errors.add("${target.machine.name} · ${e.message}")
             }

@@ -26,7 +26,10 @@ private fun Context.networks() = callbackFlow<Network?> {
     var last: Network? = manager.activeNetwork
     val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (last != null && last != network) IrohTransport.onNetworkChanged()
+            if (last != null && last != network) {
+                IrohTransport.onNetworkChanged()
+                Bridge.onNetworkChanged()
+            }
             last = network
             trySend(network)
         }
@@ -40,14 +43,23 @@ private fun stream(target: Bridge.Target, terminal: String?, fastConnect: Boolea
     val pathAndQuery = "/api/events" + if (terminal == null) "" else "?terminal=" + URLEncoder.encode(terminal, "UTF-8")
     val url = IrohTransport.httpUrl(target.endpoint, pathAndQuery)
     val isIroh = IrohTransport.isIrohEndpoint(target.endpoint)
+    val isLan = MachineStore.isPrivateLanEndpoint(target.endpoint)
+    val connectMs = when {
+        isIroh -> 12000L
+        isLan && fastConnect -> 1200L
+        fastConnect -> 1800L
+        else -> 3500L
+    }
+    val headerDeadlineMs = when {
+        isIroh -> 12000L
+        isLan && fastConnect -> 1800L
+        fastConnect -> 2500L
+        else -> 4500L
+    }
     val client = Bridge.clientFor(
         endpoint = target.endpoint,
         certSha256 = target.machine.certSha256,
-        connectTimeoutMs = when {
-            isIroh -> 15000L
-            fastConnect -> 2000L
-            else -> 5000L
-        },
+        connectTimeoutMs = connectMs,
         readTimeoutMs = 0L,
         callTimeoutMs = 0L
     )
@@ -55,9 +67,20 @@ private fun stream(target: Bridge.Target, terminal: String?, fastConnect: Boolea
         if (target.machine.token.isNotBlank()) header("Authorization", "Bearer ${target.machine.token}")
     }.build()
     val call = client.newCall(req)
+    // Cancel stale/half-open sockets if response headers + first frame do not arrive promptly.
+    val firstFrameWatch = launch(Dispatchers.IO) {
+        delay(headerDeadlineMs + 3000L)
+        call.cancel()
+    }
+    val headerWatch = launch(Dispatchers.IO) {
+        delay(headerDeadlineMs)
+        call.cancel()
+    }
     launch(Dispatchers.IO) {
+        var received = false
         try {
             call.execute().use { response ->
+                headerWatch.cancel()
                 if (!response.isSuccessful) throw IOException("Events · HTTP ${response.code}")
                 check(response.header("Content-Type")?.startsWith("text/event-stream") == true) { "Expected event stream" }
                 val source = requireNotNull(response.body).source()
@@ -65,6 +88,8 @@ private fun stream(target: Bridge.Target, terminal: String?, fastConnect: Boolea
                 val data = StringBuilder()
                 while (isActive) {
                     val line = source.readUtf8Line() ?: throw IOException("Event stream closed")
+                    received = true
+                    firstFrameWatch.cancel()
                     when {
                         line.startsWith(':') -> send(Event.Heartbeat)
                         line.startsWith("event:") -> name = line.substringAfter(':').trim()
@@ -73,7 +98,11 @@ private fun stream(target: Bridge.Target, terminal: String?, fastConnect: Boolea
                             if (data.isNotEmpty()) {
                                 val root = JSONObject(data.toString())
                                 when (name) {
-                                    "spaces" -> send(Event.Spaces(root.tree(target.machine.name)))
+                                    "spaces" -> {
+                                        val tree = root.tree(target.machine.name)
+                                        Bridge.recordSuccess(target.machine.id, target.endpoint, tree.lanEndpoints)
+                                        send(Event.Spaces(tree))
+                                    }
                                     "transcript" -> send(Event.Thread(root.transcript(requireNotNull(terminal))))
                                     "error" -> throw IOException(root.getString("error"))
                                 }
@@ -85,15 +114,26 @@ private fun stream(target: Bridge.Target, terminal: String?, fastConnect: Boolea
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { close(e) }
+        catch (e: Exception) {
+            if (isIroh) IrohTransport.evictEndpoint(target.endpoint)
+            if (isLan && !received) Bridge.recordLanFailure(target.machine.id, target.endpoint)
+            close(e)
+        } finally {
+            headerWatch.cancel()
+            firstFrameWatch.cancel()
+        }
     }
-    awaitClose { call.cancel() }
+    awaitClose {
+        headerWatch.cancel()
+        firstFrameWatch.cancel()
+        call.cancel()
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 internal fun Context.events(terminal: String?) = networks().flatMapLatest {
     flow {
-        var backoff = 1000L
+        var backoff = 500L
         while (currentCoroutineContext().isActive) {
             val targets = Bridge.targetsFor()
             if (targets.isEmpty()) {
@@ -104,17 +144,17 @@ internal fun Context.events(terminal: String?) = networks().flatMapLatest {
             for ((idx, target) in targets.withIndex()) {
                 val started = SystemClock.elapsedRealtime()
                 stream(target, terminal, fastConnect = idx == 0 && targets.size > 1)
-                    .timeout(55.seconds)
+                    .timeout(35.seconds)
                     .catch { e ->
                         Log.w("Herdr", "Lost events from ${target.endpoint}", e)
                         errors.add("${target.machine.name} · ${e.message}")
                     }
                     .collect { if (it != Event.Heartbeat) emit(it) }
-                if (SystemClock.elapsedRealtime() - started >= 25000L) backoff = 1000L
+                if (SystemClock.elapsedRealtime() - started >= 20000L) backoff = 500L
             }
             emit(Event.Disconnected(errors.joinToString(" · ")))
             delay(backoff)
-            backoff = (backoff * 2).coerceAtMost(15000L)
+            backoff = (backoff * 2).coerceAtMost(10000L)
         }
     }
 }

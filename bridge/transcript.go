@@ -93,6 +93,8 @@ func (t terminal) kind() string {
 		return "claude"
 	case app == "codex" || name == "codex":
 		return "codex"
+	case app == "pi" || name == "pi":
+		return "pi"
 	}
 	return "shell"
 }
@@ -100,6 +102,88 @@ func (t terminal) kind() string {
 var uuidRE = regexp.MustCompile(`^[0-9a-f-]{36}$`)
 var agyPath = regexp.MustCompile(`antigravity-cli/(?:presence|conversations)/([0-9a-f-]{36})\.(?:lock|db)`)
 var claudeFile = regexp.MustCompile(`/\.claude/projects/[^/]+/[0-9a-f-]{36}\.jsonl$`)
+var piStampRE = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)_`)
+
+func resolvePi(home string, t terminal, p process) (string, error) {
+	for i, a := range p.Argv {
+		if i+1 >= len(p.Argv) {
+			break
+		}
+		if a == "--session" || a == "-s" || a == "--resume" || a == "-r" {
+			v := p.Argv[i+1]
+			if strings.HasSuffix(v, ".jsonl") {
+				if _, err := os.Stat(v); err == nil {
+					return v, nil
+				}
+			}
+			if files, _ := filepath.Glob(filepath.Join(home, ".pi/agent/sessions/*/*"+v+"*.jsonl")); len(files) > 0 {
+				return files[len(files)-1], nil
+			}
+		}
+	}
+	var patterns []string
+	if p.Cwd != "" {
+		encoded := "--" + strings.ReplaceAll(strings.Trim(p.Cwd, "/"), "/", "-") + "--"
+		patterns = append(patterns, filepath.Join(home, ".pi/agent/sessions", encoded, "*.jsonl"))
+	}
+	patterns = append(patterns, filepath.Join(home, ".pi/agent/sessions", "*", "*.jsonl"))
+
+	var candidates []string
+	for _, pat := range patterns {
+		files, err := filepath.Glob(pat)
+		if err != nil {
+			return "", err
+		}
+		if len(files) > 0 {
+			candidates = files
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return "", nil
+	}
+
+	absDiff := func(a, b int64) int64 {
+		if a > b {
+			return a - b
+		}
+		return b - a
+	}
+	best := ""
+	var bestScore int64 = 1<<62 - 1
+	var bestMod int64
+	for _, f := range candidates {
+		info, err := os.Stat(f)
+		if err != nil {
+			continue
+		}
+		modMS := info.ModTime().UnixMilli()
+		var score int64
+		if t.StatusMS > 0 {
+			score = absDiff(modMS, t.StatusMS)
+		} else {
+			score = -modMS
+		}
+		if t.CreatedMS > 0 {
+			if m := piStampRE.FindStringSubmatch(filepath.Base(f)); m != nil {
+				if ts, err := time.Parse("2006-01-02T15-04-05-000Z", m[1]); err == nil {
+					// Penalize sessions started long before this terminal existed.
+					if ts.UnixMilli()+60_000 < t.CreatedMS {
+						score += 3600_000
+					} else {
+						score += absDiff(ts.UnixMilli(), t.CreatedMS) / 10
+					}
+				}
+			}
+		}
+		if best == "" || score < bestScore || (score == bestScore && modMS > bestMod) {
+			best = f
+			bestScore = score
+			bestMod = modMS
+		}
+	}
+	return best, nil
+}
 
 func conversation(ctx context.Context, base string, ids []string) (string, error) {
 	slices.Sort(ids)
@@ -129,6 +213,9 @@ func resolve(ctx context.Context, home string, t terminal) (string, error) {
 	kind, p := t.kind(), t.proc()
 	if kind == "shell" || strings.HasPrefix(t.Address, "devbox/") {
 		return "", nil
+	}
+	if kind == "pi" {
+		return resolvePi(home, t, p)
 	}
 	base := filepath.Join(home, ".gemini/antigravity-cli")
 	agyFile := func(id string) string {
@@ -212,18 +299,23 @@ type message struct {
 	At    string   `json:"at"`
 }
 type block struct {
-	Type, Name, Text string
-	Args, Input      map[string]any
+	Type, Name, Text       string
+	Args, Input, Arguments map[string]any
 }
 type record struct {
-	Type, Source, Timestamp, UUID string
-	Created                       string `json:"created_at"`
-	Step                          *int   `json:"step_index"`
-	Ordinal                       *int
-	Content                       json.RawMessage
-	Calls                         []block `json:"tool_calls"`
-	Message                       struct{ Content json.RawMessage }
-	Payload                       struct {
+	Type, Source, Timestamp, UUID, ID string
+	CustomType                        string `json:"customType"`
+	Created                           string `json:"created_at"`
+	Step                              *int   `json:"step_index"`
+	Ordinal                           *int
+	Content                           json.RawMessage
+	Data                              json.RawMessage
+	Calls                             []block `json:"tool_calls"`
+	Message                           struct {
+		Role    string
+		Content json.RawMessage
+	}
+	Payload struct {
 		Type, Role, Name string
 		Content          json.RawMessage
 	}
@@ -359,6 +451,27 @@ func (j *journal) consume(kind string, line []byte) error {
 			role = r.Payload.Role
 			raw = r.Payload.Content
 		}
+	case "pi":
+		if r.Type == "custom" && r.CustomType == "goal-state" {
+			var g struct{ Goal any }
+			if json.Unmarshal(r.Data, &g) == nil {
+				j.latest.goal = g.Goal != nil
+			}
+			return nil
+		}
+		if r.Type == "custom_message" && r.CustomType == "goal-contract" {
+			var text string
+			if json.Unmarshal(r.Content, &text) == nil && strings.Contains(text, "Goal mode is inactive") {
+				j.latest.goal = false
+			}
+			return nil
+		}
+		if r.Type != "message" {
+			return nil
+		}
+		role = r.Message.Role
+		id = clip(first(r.ID, id), 10)
+		raw = r.Message.Content
 	}
 	if role != "assistant" && role != "user" {
 		return nil
@@ -377,6 +490,10 @@ func (j *journal) consume(kind string, line []byte) error {
 			case "tool_use":
 				if role == "assistant" {
 					j.pending = append(j.pending, tool(b.Name, b.Input, "description", "file_path", "command"))
+				}
+			case "toolCall":
+				if role == "assistant" {
+					j.pending = append(j.pending, tool(b.Name, b.Arguments, "command", "path", "file_path", "query", "url", "description"))
 				}
 			}
 		}
