@@ -148,7 +148,7 @@ func (m *mac) captureAddHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "ctx command not found on host")
 		return
 	}
-	var urlStr, textStr, noteStr, areaStr, tmpImage string
+	var urlStr, textStr, noteStr, tmpImage string
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
@@ -159,7 +159,6 @@ func (m *mac) captureAddHandler(w http.ResponseWriter, r *http.Request) {
 		urlStr = strings.TrimSpace(r.FormValue("url"))
 		textStr = strings.TrimSpace(r.FormValue("text"))
 		noteStr = strings.TrimSpace(r.FormValue("note"))
-		areaStr = strings.TrimSpace(r.FormValue("area"))
 		if f, hdr, err := r.FormFile("file"); err == nil {
 			defer f.Close()
 			ext := strings.ToLower(filepath.Ext(hdr.Filename))
@@ -189,7 +188,6 @@ func (m *mac) captureAddHandler(w http.ResponseWriter, r *http.Request) {
 			URL  string `json:"url"`
 			Text string `json:"text"`
 			Note string `json:"note"`
-			Area string `json:"area"`
 		}
 		if json.Unmarshal(raw, &in) != nil {
 			fail(w, 400, "bad json")
@@ -198,7 +196,6 @@ func (m *mac) captureAddHandler(w http.ResponseWriter, r *http.Request) {
 		urlStr = strings.TrimSpace(in.URL)
 		textStr = strings.TrimSpace(in.Text)
 		noteStr = strings.TrimSpace(in.Note)
-		areaStr = strings.TrimSpace(in.Area)
 	}
 
 	if urlStr == "" && textStr == "" && noteStr == "" && tmpImage == "" {
@@ -212,9 +209,6 @@ func (m *mac) captureAddHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if noteStr != "" {
 		args = append(args, "--note", noteStr)
-	}
-	if areaStr != "" {
-		args = append(args, "--area", areaStr)
 	}
 	if tmpImage != "" {
 		args = append(args, "--image", tmpImage)
@@ -249,7 +243,7 @@ func (m *mac) captureActionHandler(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ID     string `json:"id"`
 		Action string `json:"action"`
-		Area   string `json:"area"`
+		Tags   string `json:"tags"`
 	}
 	if json.Unmarshal(raw, &in) != nil {
 		fail(w, 400, "bad json")
@@ -268,12 +262,8 @@ func (m *mac) captureActionHandler(w http.ResponseWriter, r *http.Request) {
 		args = []string{"capture", "unarchive", in.ID}
 	case "enrich":
 		args = []string{"capture", "enrich", in.ID}
-	case "area":
-		if strings.TrimSpace(in.Area) == "" {
-			fail(w, 400, "empty area")
-			return
-		}
-		args = []string{"capture", "set", in.ID, "--area", strings.TrimSpace(in.Area)}
+	case "tags":
+		args = []string{"capture", "set", in.ID, "--tags", strings.TrimSpace(in.Tags)}
 	default:
 		fail(w, 400, "invalid capture action")
 		return

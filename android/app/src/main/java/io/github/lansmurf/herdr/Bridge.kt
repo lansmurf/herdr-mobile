@@ -680,9 +680,9 @@ object Bridge {
         return request("ext/captures", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ -> root }
     }
 
-    suspend fun captureAction(id: String, action: String, area: String = ""): CaptureBoard {
+    suspend fun captureAction(id: String, action: String, tags: String = ""): CaptureBoard {
         val body = JSONObject().put("id", id).put("action", action)
-        if (area.isNotBlank()) body.put("area", area.trim())
+        if (tags.isNotBlank()) body.put("tags", tags.trim())
         return request("ext/captures/action", { post(body.toString().toRequestBody("application/json".toMediaType())) }) { root, _ ->
             root.captureBoard()
         }

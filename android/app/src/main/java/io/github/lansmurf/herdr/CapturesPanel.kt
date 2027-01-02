@@ -88,43 +88,65 @@ private fun shortAge(iso: String): String = try {
 
 @Composable
 fun CapturesPanel(nav: Navigator, query: String) {
-    var selectedArea by remember { mutableStateOf<String?>(null) }
+    var selectedTag by remember { mutableStateOf<String?>(null) }
+    var selectedKind by remember { mutableStateOf<String?>(null) }
     var selectedId by remember { mutableStateOf<String?>(null) }
     var mutationError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     nav.captures.Content({ nav.refresh++ }) { board ->
         val q = query.trim().lowercase()
-        val areas = remember(board.items) {
-            board.items.mapNotNull { it.area.takeIf(String::isNotBlank) }.distinct().sorted()
+        val topTags = remember(board.items) {
+            val counts = mutableMapOf<String, Int>()
+            board.items.forEach { item ->
+                item.tags.forEach { t ->
+                    val k = t.trim().lowercase()
+                    if (k.isNotEmpty()) counts[k] = (counts[k] ?: 0) + 1
+                }
+            }
+            counts.entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+                .take(14).map { it.key }
         }
-        if (selectedArea != null && selectedArea !in areas) selectedArea = null
+        val kinds = remember(board.items) {
+            board.items.mapNotNull { it.kind.takeIf(String::isNotBlank) }.distinct().sorted()
+        }
+        if (selectedTag != null && selectedTag !in topTags) selectedTag = null
+        if (selectedKind != null && selectedKind !in kinds) selectedKind = null
 
-        val filtered = remember(board.items, q, selectedArea) {
+        val filtered = remember(board.items, q, selectedTag, selectedKind) {
             board.items.filter { item ->
-                (selectedArea == null || item.area.equals(selectedArea, ignoreCase = true)) &&
+                (selectedTag == null || item.tags.any { it.equals(selectedTag, ignoreCase = true) }) &&
+                    (selectedKind == null || item.kind.equals(selectedKind, ignoreCase = true)) &&
                     (q.isEmpty() ||
                         item.title.lowercase().contains(q) ||
                         item.summary.lowercase().contains(q) ||
                         item.rawText.lowercase().contains(q) ||
                         item.author.lowercase().contains(q) ||
-                        item.area.lowercase().contains(q) ||
+                        item.kind.lowercase().contains(q) ||
                         item.tags.any { it.lowercase().contains(q) })
             }
         }
 
         Column(Modifier.fillMaxSize()) {
-            if (areas.isNotEmpty()) {
+            if (topTags.isNotEmpty() || kinds.size > 1) {
                 Row(
                     Modifier.fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    AreaChip("All", selectedArea == null) { selectedArea = null }
-                    areas.forEach { area ->
-                        AreaChip(area, selectedArea == area) {
-                            selectedArea = if (selectedArea == area) null else area
+                    FilterChipPill("All", selectedTag == null && selectedKind == null) {
+                        selectedTag = null
+                        selectedKind = null
+                    }
+                    kinds.forEach { kind ->
+                        FilterChipPill(kind, selectedKind == kind) {
+                            selectedKind = if (selectedKind == kind) null else kind
+                        }
+                    }
+                    topTags.forEach { tag ->
+                        FilterChipPill("#$tag", selectedTag == tag) {
+                            selectedTag = if (selectedTag == tag) null else tag
                         }
                     }
                 }
@@ -184,7 +206,7 @@ fun CapturesPanel(nav: Navigator, query: String) {
 }
 
 @Composable
-private fun AreaChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun FilterChipPill(label: String, selected: Boolean, onClick: () -> Unit) {
     Text(
         label,
         color = if (selected) Paper else Muted,
@@ -204,8 +226,7 @@ private fun CaptureCardRow(item: CaptureItem, onClick: () -> Unit) {
     val thumb = firstMedia?.let { rememberCaptureBitmap(item.id, it) }
     val pending = item.status == "pending"
     val meta = listOfNotNull(
-        item.area.ifBlank { if (pending) "classifying" else null },
-        item.kind.ifBlank { null },
+        item.kind.ifBlank { if (pending) "classifying" else null },
         item.author.ifBlank { null },
         shortAge(item.at).ifBlank { null }
     ).joinToString(" · ")
@@ -253,6 +274,15 @@ private fun CaptureCardRow(item: CaptureItem, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (item.tags.isNotEmpty()) {
+                Text(
+                    item.tags.take(4).joinToString("  ") { "#$it" },
+                    color = Dim.copy(alpha = 0.85f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         if (thumb != null) {
             Image(
@@ -280,7 +310,6 @@ private fun CaptureDetailSheet(
     var enriching by remember(item.id) { mutableStateOf(false) }
 
     val meta = listOfNotNull(
-        item.area.ifBlank { null },
         item.kind.ifBlank { null },
         item.author.ifBlank { null },
         date(item.at).ifBlank { null }
