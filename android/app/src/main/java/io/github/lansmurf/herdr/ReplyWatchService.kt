@@ -78,6 +78,7 @@ class ReplyWatchService : Service() {
     override fun onCreate() {
         super.onCreate()
         IrohTransport.init(applicationContext)
+        MachineStore.init(this)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

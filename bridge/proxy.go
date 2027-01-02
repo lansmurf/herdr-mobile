@@ -75,23 +75,66 @@ func (p *proxyBridge) cache(raw []byte) {
 	}
 }
 
-func (p *proxyBridge) offline(ctx context.Context, reason string) (object, error) {
+func (p *proxyBridge) offline(ctx context.Context, reason string, compact bool) (object, error) {
 	waiting, err := p.waiting(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var cached struct {
-		At     string          `json:"at"`
-		Peers  json.RawMessage `json:"peers"`
-		Spaces json.RawMessage `json:"spaces"`
+		At     string                       `json:"at"`
+		Peers  json.RawMessage              `json:"peers"`
+		Spaces []map[string]json.RawMessage `json:"spaces"`
 	}
-	cached.Peers, cached.Spaces = json.RawMessage("[]"), json.RawMessage("[]")
+	cached.Peers, cached.Spaces = json.RawMessage("[]"), []map[string]json.RawMessage{}
 	if b, err := os.ReadFile(p.cacheFile); err == nil {
 		if err := json.Unmarshal(b, &cached); err != nil {
 			return nil, fmt.Errorf("parse cached spaces: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read cached spaces: %w", err)
+	}
+	// Keep the original complete frame on disk. Restore nested tabs in layout
+	// order only when a legacy reader asks for a compact snapshot.
+	var byTerm map[string]json.RawMessage
+	for _, sp := range cached.Spaces {
+		if compact {
+			delete(sp, "tabs")
+		} else if sp["tabs"] == nil {
+			if byTerm == nil {
+				var peers []json.RawMessage
+				if err := json.Unmarshal(cached.Peers, &peers); err != nil {
+					return nil, err
+				}
+				byTerm = make(map[string]json.RawMessage, len(peers))
+				for _, raw := range peers {
+					var peer struct{ Terminal string }
+					if err := json.Unmarshal(raw, &peer); err != nil {
+						return nil, err
+					}
+					byTerm[peer.Terminal] = raw
+				}
+			}
+			var order []string
+			if raw := sp["tab_order"]; raw != nil {
+				if err := json.Unmarshal(raw, &order); err != nil {
+					return nil, err
+				}
+			}
+			tabs := make([]json.RawMessage, 0, len(order))
+			for _, term := range order {
+				tab, ok := byTerm[term]
+				if !ok {
+					return nil, fmt.Errorf("missing cached tab %s", term)
+				}
+				tabs = append(tabs, tab)
+			}
+			raw, err := json.Marshal(tabs)
+			if err != nil {
+				return nil, err
+			}
+			sp["tabs"] = raw
+		}
+		delete(sp, "tab_order")
 	}
 	return object{
 		"host":           p.id.Name,
@@ -154,7 +197,7 @@ func (p *proxyBridge) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if path == "/spaces" && r.Method == "GET" {
-			data, e := p.offline(r.Context(), err.Error())
+			data, e := p.offline(r.Context(), err.Error(), r.URL.Query().Get("compact") == "1")
 			result(w, data, e)
 			return
 		}

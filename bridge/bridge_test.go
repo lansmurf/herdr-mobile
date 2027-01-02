@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIdentityAndCertPinStable(t *testing.T) {
@@ -116,8 +119,8 @@ func TestSpaceHandlersValidationAndDedup(t *testing.T) {
 	}
 
 	m := &mac{app: fakeApp, hc: fakeHC}
-	if got := m.hcMachines(context.Background()); !slices.Equal(got, []string{"box-a", "box-b"}) {
-		t.Fatalf("hcMachines got %v", got)
+	if got, err := m.hcMachines(context.Background()); err != nil || !slices.Equal(got, []string{"box-a", "box-b"}) {
+		t.Fatalf("hcMachines got %v, error %v", got, err)
 	}
 
 	for _, tc := range []struct {
@@ -168,4 +171,49 @@ func TestSpaceHandlersValidationAndDedup(t *testing.T) {
 	if got := m.snapshot().spaces; len(got) != 1 || got[0].ID != "s1" {
 		t.Fatalf("expected reloaded layout, got %+v", got)
 	}
+}
+
+func TestCompactStreamCaptureChange(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "board.db"))
+	check(err)
+	defer func() { check(db.Close()) }()
+	_, err = db.Exec(`CREATE TABLE captures(id, url, raw_text, note, author, title, summary, area, kind, tags, media, status, at, archived);
+        INSERT INTO captures(id, archived) VALUES ('first',0)`)
+	check(err)
+	m := &mac{local: &local{db: db}, id: &identity{}}
+	m.state.spaces = []layoutSpace{{ID: "work"}}
+	srv := httptest.NewServer(compressResponses(http.HandlerFunc(m.events)))
+	defer srv.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(srv.URL + "/api/events?compact=1&shelf=captures")
+	check(err)
+	defer func() { check(resp.Body.Close()) }()
+	reader := bufio.NewReader(resp.Body)
+	frame := func(name string) string {
+		t.Helper()
+		event, err := reader.ReadString('\n')
+		check(err)
+		data, err := reader.ReadString('\n')
+		check(err)
+		end, err := reader.ReadString('\n')
+		check(err)
+		if event != "event: "+name+"\n" || end != "\n" || strings.Contains(data, `"error":`) || !json.Valid([]byte(strings.TrimPrefix(data, "data: "))) {
+			t.Fatalf("invalid %s frame: %s%s%s", name, event, data, end)
+		}
+		return data
+	}
+	if got := frame("spaces"); !resp.Uncompressed || !strings.Contains(got, `"name":"work"`) || strings.Contains(got, `"tabs":`) {
+		t.Fatalf("expected compressed compact spaces, got %s", got)
+	}
+	frame("shelf")
+	_, err = db.Exec(`UPDATE captures SET summary='ready'`)
+	check(err)
+	m.hub.boardsChanged("")
+	frame("shelf")
 }

@@ -58,11 +58,11 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
     var manageSpacesOpen by remember { mutableStateOf(false) }
     val activeMachine = MachineStore.active
     val online = nav.tree.value?.online == true && nav.tree.error == null
-    val tasksAvailable = nav.tree.value?.hasTasksExtension == true && nav.showTasksExtension
-    val capturesAvailable = nav.tree.value?.hasCapturesExtension == true && nav.showCapturesExtension
+    val tasksAvailable = nav.tasksAvailable
+    val capturesAvailable = nav.capturesAvailable
     val shelfAvailable = tasksAvailable || capturesAvailable
-    val showingTasks = shelfAvailable && nav.showTasks
-    val showingCold = showingTasks && (nav.showCold && capturesAvailable || !tasksAvailable)
+    val showingTasks = nav.shelf != null
+    val showingCold = nav.shelf == Shelf.Captures
     val currentPeer = if (nav.showQuickReturn && query.isEmpty() && !showingTasks) nav.peer else null
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(50.dp).padding(start = 12.dp, end = 6.dp),
@@ -119,7 +119,7 @@ fun SpacesPanel(nav: Navigator, updater: Updater, active: Boolean, resume: () ->
                     Caption(waiting.size.toString(), Paper)
                 }
             }
-            IconButton(onClick = {
+            if (!showingCold) IconButton(onClick = {
                 focus.clearFocus()
                 if (showingTasks) {
                     nav.addTaskSaga = null

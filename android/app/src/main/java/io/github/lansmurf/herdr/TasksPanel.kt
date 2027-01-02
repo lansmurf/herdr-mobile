@@ -277,8 +277,7 @@ fun TasksPanel(
                     mutationError = null
                     scope.launch {
                         try {
-                            val updated = op()
-                            nav.tasks.accept(updated)
+                            nav.tasks.mutate(op)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -299,8 +298,7 @@ fun TasksPanel(
                     dismissAdd()
                     scope.launch {
                         try {
-                            val updated = Bridge.taskAdd(title, saga, priority, due)
-                            nav.tasks.accept(updated)
+                            nav.tasks.mutate { Bridge.taskAdd(title, saga, priority, due) }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {

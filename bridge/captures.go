@@ -226,7 +226,7 @@ func (m *mac) captureAddHandler(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(out, &created) != nil {
 		created = object{"raw": strings.TrimSpace(string(out))}
 	}
-	m.hub.publish("", true)
+	m.hub.boardsChanged("")
 	reply(w, 200, object{"ok": true, "capture": created})
 }
 
@@ -276,7 +276,7 @@ func (m *mac) captureActionHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, err.Error())
 		return
 	}
-	m.hub.publish("", true)
+	m.hub.boardsChanged("")
 	data, err := m.capturesPayload(r.Context())
 	result(w, data, err)
 }

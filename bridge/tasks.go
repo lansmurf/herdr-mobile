@@ -120,6 +120,36 @@ func strVal(v any) string {
 	return fmt.Sprint(v)
 }
 
+type liveTab struct {
+	ref     string
+	working bool
+}
+type taskLive struct {
+	tabs          map[string]liveTab
+	orchestrators map[string]bool
+}
+
+func (snap snapshot) taskLive() taskLive {
+	order, places := snap.order()
+	tabByID := map[string]liveTab{}
+	orchWorking := map[string]bool{}
+	for _, a := range order {
+		v, p := snap.terms[a], places[a]
+		st, _, _ := v.status()
+		ref := p.space + "/" + p.name
+		lt := liveTab{ref: ref, working: st == "working"}
+		if p.id != "" {
+			tabByID[p.id] = lt
+			tabByID[short(p.id)] = lt
+		}
+		if p.name == "orchestrator" && st == "working" {
+			orchWorking[p.space] = true
+		}
+	}
+
+	return taskLive{tabByID, orchWorking}
+}
+
 func (m *mac) tasksPayload(ctx context.Context) (object, error) {
 	if m.db == nil {
 		return object{"at": now(), "can_write": false, "orchestrators": map[string]bool{}, "items": []taskItem{}}, nil
@@ -130,13 +160,14 @@ func (m *mac) tasksPayload(ctx context.Context) (object, error) {
 		dueExpr = "coalesce(due_at,'') AS due_at"
 	}
 	recent := time.Now().UTC().AddDate(0, 0, -14).Format(time.RFC3339)
+	const selected = `deleted = 0 AND (done_at IS NULL OR done_at = '' OR done_at >= ?)`
 	rows, err := m.query(ctx, `SELECT id, title, coalesce(saga,'') AS saga, coalesce(priority,'core') AS priority,
 		coalesce(phase,'') AS phase, coalesce(note,'') AS note, coalesce(ticket,'') AS ticket,
 		coalesce(prs,'[]') AS prs, coalesce(host,'') AS host, coalesce(tab,'') AS tab,
 		coalesce(place,'') AS place, coalesce(agent,'') AS agent, coalesce(session,'') AS session,
 		coalesce(done_at,'') AS done_at, `+dueExpr+`, coalesce(at,'') AS at
 		FROM todos
-		WHERE deleted = 0 AND (done_at IS NULL OR done_at = '' OR done_at >= ?)
+		WHERE `+selected+`
 		ORDER BY at DESC`, recent)
 	if err != nil {
 		return nil, err
@@ -153,7 +184,7 @@ func (m *mac) tasksPayload(ctx context.Context) (object, error) {
 	}
 	stepRows, err := m.query(ctx, `SELECT todo, text, `+detailExpr+`, `+ticketExpr+`,
 		coalesce(prs,'[]') AS prs, coalesce(done_at,'') AS done_at
-		FROM steps ORDER BY at, id`)
+		FROM steps WHERE todo IN (SELECT id FROM todos WHERE `+selected+`) ORDER BY at, id`, recent)
 	if err != nil {
 		return nil, err
 	}
@@ -172,28 +203,8 @@ func (m *mac) tasksPayload(ctx context.Context) (object, error) {
 		stepsByTodo[tid] = list
 	}
 
-	snap := m.snapshot()
-	order, places := snap.order()
-	type liveTab struct {
-		ref    string
-		status string
-	}
-	tabByID := map[string]liveTab{}
-	orchWorking := map[string]bool{}
-	for _, a := range order {
-		v, p := snap.terms[a], places[a]
-		st, _, _ := v.status()
-		ref := p.space + "/" + p.name
-		lt := liveTab{ref: ref, status: st}
-		if p.id != "" {
-			tabByID[p.id] = lt
-			tabByID[short(p.id)] = lt
-		}
-		if p.name == "orchestrator" && st == "working" {
-			orchWorking[p.space] = true
-		}
-	}
-
+	liveState := m.snapshot().taskLive()
+	tabByID, orchWorking := liveState.tabs, liveState.orchestrators
 	// Count how many active items claim each live tab so shared orchestrators never fake working state.
 	claimCount := map[string]int{}
 	for _, r := range rows {
@@ -230,7 +241,7 @@ func (m *mac) tasksPayload(ctx context.Context) (object, error) {
 			}
 		}
 		sharedTab := live && claimCount[lt.ref] > 1
-		exclusiveWorking := doneAt == "" && live && !sharedTab && lt.status == "working"
+		exclusiveWorking := doneAt == "" && live && !sharedTab && lt.working
 		peerRef := place
 		if live {
 			peerRef = lt.ref
@@ -330,7 +341,7 @@ func (m *mac) taskStepHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, err.Error())
 		return
 	}
-	m.hub.publish("", true)
+	m.hub.boardsChanged("")
 	data, err := m.tasksPayload(r.Context())
 	result(w, data, err)
 }
@@ -383,7 +394,7 @@ func (m *mac) taskSetHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, err.Error())
 		return
 	}
-	m.hub.publish("", true)
+	m.hub.boardsChanged("")
 	data, err := m.tasksPayload(r.Context())
 	result(w, data, err)
 }
@@ -425,7 +436,7 @@ func (m *mac) taskAddHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, err.Error())
 		return
 	}
-	m.hub.publish("", true)
+	m.hub.boardsChanged("")
 	data, err := m.tasksPayload(r.Context())
 	result(w, data, err)
 }

@@ -46,6 +46,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 
 val Ink = Color(0xFF09090B)
 val Panel = Color(0xFF131418)
@@ -121,7 +122,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+enum class Shelf { Tasks, Captures }
+
 class Resource<T> {
+    private var revision = 0
+    private var mutation: Job? = null
+
+    suspend fun mutate(change: suspend () -> T) = coroutineScope {
+        val machine = MachineStore.activeId
+        val previous = mutation
+        mutation = coroutineContext.job
+        previous?.join()
+        if (machine == MachineStore.activeId) {
+            val updated = change()
+            ensureActive()
+            if (machine == MachineStore.activeId) accept(updated)
+        }
+    }
+
     var value: T? by mutableStateOf(null)
         private set
     var error by mutableStateOf<String?>(null)
@@ -130,25 +148,37 @@ class Resource<T> {
         private set
 
     fun accept(next: T) {
+        revision++
+        busy = false
         value = next
         error = null
     }
 
     fun clear() {
+        revision++
+        mutation?.cancel()
+        mutation = null
         value = null
         error = null
         busy = false
     }
 
-    fun disconnected(detail: String) { error = detail }
+    fun disconnected(detail: String) {
+        revision++
+        busy = false
+        error = detail
+    }
 
     suspend fun load(fetch: suspend () -> T) {
+        val started = ++revision
         busy = true
         try {
-            accept(fetch())
+            val loaded = fetch()
+            currentCoroutineContext().ensureActive()
+            if (started == revision) accept(loaded)
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { error = e.message ?: e.toString() }
-        finally { busy = false }
+        catch (e: Exception) { if (started == revision) error = e.message ?: e.toString() }
+        finally { if (started == revision) busy = false }
     }
 }
 
@@ -253,6 +283,14 @@ class Navigator(app: Application) : AndroidViewModel(app) {
     var showActive by mutableStateOf(false)
     var showTasks by mutableStateOf(false)
     var showCold by mutableStateOf(false)
+    val tasksAvailable get() = tree.value?.hasTasksExtension == true && showTasksExtension
+    val capturesAvailable get() = tree.value?.hasCapturesExtension == true && showCapturesExtension
+    val shelf get() = when {
+        !showTasks -> null
+        capturesAvailable && (showCold || !tasksAvailable) -> Shelf.Captures
+        tasksAvailable -> Shelf.Tasks
+        else -> null
+    }
     var addTaskSaga by mutableStateOf<String?>(null)
     var linkingMachine by mutableStateOf(false)
 
@@ -302,8 +340,8 @@ class Navigator(app: Application) : AndroidViewModel(app) {
 
     private val threadCache = LinkedHashMap<String, Transcript>(16, 0.75f, true)
 
-    fun cacheThread(terminal: String, transcript: Transcript) {
-        val key = "${MachineStore.activeId.orEmpty()}:$terminal"
+    fun cacheThread(machineId: String, terminal: String, transcript: Transcript) {
+        val key = "$machineId:$terminal"
         threadCache[key] = transcript
         if (threadCache.size > 16) {
             val eldest = threadCache.keys.firstOrNull()
@@ -338,15 +376,6 @@ class Navigator(app: Application) : AndroidViewModel(app) {
             val cached = threadCache[key]
             cached?.let { fresh.accept(it) }
             thread = fresh
-            if (cached == null) {
-                viewModelScope.launch {
-                    try {
-                        val loaded = Bridge.transcript(next.terminal)
-                        cacheThread(next.terminal, loaded)
-                        if (peer?.terminal == next.terminal && fresh.value == null) fresh.accept(loaded)
-                    } catch (_: Exception) {}
-                }
-            }
         }
         peer = next
     }
@@ -389,6 +418,123 @@ class Navigator(app: Application) : AndroidViewModel(app) {
         doc = null
         questions = returnToDecision
         returnToDecision = null
+    }
+}
+
+private suspend fun Navigator.watch(
+    context: android.content.Context, machineId: String, terminal: String?, visit: Resource<Transcript>?, visible: Shelf?
+) = coroutineScope {
+    fun current() = MachineStore.active?.id == machineId && (visit == null || thread === visit)
+    fun acceptTranscript(data: Transcript) {
+        if (current() && visit != null && terminal != null) {
+            cacheThread(machineId, terminal, data)
+            visit.accept(data)
+        }
+    }
+
+    val board = when (visible) {
+        Shelf.Tasks -> tasks
+        Shelf.Captures -> captures
+        null -> null
+    }
+    val refreshShelf = Channel<Unit>(Channel.CONFLATED)
+    if (visible != null) launch {
+        for (signal in refreshShelf) {
+            if (!current() || shelf != visible) break
+            if (Routes.current.value == null) continue
+            when (visible) {
+                Shelf.Tasks -> tasks.load { Bridge.tasks() }
+                Shelf.Captures -> captures.load { Bridge.captures() }
+            }
+        }
+    }
+    var legacyRefresh: Job? = null
+    var legacyPeers: Map<String, Pair<String, Boolean>>? = null
+    var treeRecovery: Job? = null
+    var threadRecovery: Job? = null
+    var disconnected: String? = null
+
+    fun recoverThread(wait: Long) {
+        if (terminal == null || visit == null) return
+        threadRecovery = launch {
+            delay(wait)
+            if (!current() || Routes.current.value == null) return@launch
+            try {
+                val data = Bridge.transcript(terminal)
+                ensureActive()
+                acceptTranscript(data)
+                if (current()) disconnected?.let(visit::disconnected)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (current()) visit.disconnected(e.message ?: e.toString()) }
+        }
+    }
+    context.events(terminal, visible, machineId).collect { event ->
+        if (!current()) return@collect
+        when (event) {
+            Event.Connecting, Event.Offline -> {
+                threadRecovery?.cancel()
+                treeRecovery?.cancel()
+                legacyRefresh?.cancel()
+                legacyRefresh = null
+                legacyPeers = null
+                disconnected = null
+                if (event == Event.Offline) {
+                    tree.disconnected("No network")
+                    visit?.disconnected("No network")
+                    board?.disconnected("No network")
+                } else {
+                    // Give the stream the same grace as the first-frame watchdog.
+                    recoverThread(3000L)
+                }
+            }
+            is Event.Spaces -> {
+                treeRecovery?.cancel()
+                tree.accept(event.tree)
+                ShareShortcuts.sync(context, event.tree.hasCapturesExtension)
+                if (!event.tree.hasTasksExtension && !event.tree.hasCapturesExtension) showTasks = false
+                ReplyWatches.update(event.tree)
+                if (!event.tree.online) visit?.disconnected(event.tree.offlineReason)
+                if (terminal == null) disconnected = null
+                if (visible != null && !event.shelfEvents) {
+                    // Older bridges cannot signal capture-only edits.
+                    val peers = if (visible == Shelf.Tasks) event.tree.peers.associate {
+                        it.terminal to ("${it.space}/${it.name}" to (it.status == "working"))
+                    } else emptyMap()
+                    if (legacyPeers != peers) refreshShelf.trySend(Unit)
+                    legacyPeers = peers
+                    if (legacyRefresh == null) legacyRefresh = launch {
+                        while (isActive) {
+                            delay(30_000L)
+                            refreshShelf.send(Unit)
+                        }
+                    }
+                }
+            }
+            is Event.ShelfChanged -> {
+                legacyRefresh?.cancel()
+                legacyRefresh = null
+                legacyPeers = null
+                if (event.error != null) board?.disconnected(event.error)
+                else refreshShelf.trySend(Unit)
+            }
+            is Event.Thread -> {
+                threadRecovery?.cancel()
+                acceptTranscript(event.transcript)
+                disconnected = null
+            }
+            is Event.Disconnected -> if (disconnected == null) {
+                disconnected = event.detail
+                tree.disconnected(event.detail)
+                visit?.disconnected(event.detail)
+                treeRecovery = launch {
+                    tree.load { Bridge.spaces().also { if (current()) ReplyWatches.update(it) } }
+                    if (current() && tree.error == null) tree.disconnected(event.detail)
+                }
+                if (threadRecovery?.isActive != true) recoverThread(0)
+                if (visible != null) refreshShelf.trySend(Unit)
+            }
+            Event.Heartbeat -> Unit
+        }
     }
 }
 
@@ -472,9 +618,10 @@ private fun Herdr(
             move(0)
         }
     }
-    val drilled = panel && !nav.showTasks && nav.spaceLayout == SpaceLayout.Drill && nav.drilledSpace != null
-    val activeFilter = panel && !nav.showTasks && nav.showActive
-    val tasksOpen = panel && nav.showTasks
+    val shelf = nav.shelf.takeIf { panel && nav.doc == null && nav.questions == null }
+    val drilled = panel && shelf == null && nav.spaceLayout == SpaceLayout.Drill && nav.drilledSpace != null
+    val activeFilter = panel && shelf == null && nav.showActive
+    val tasksOpen = shelf != null
     BackHandler(nav.doc != null || destination == 1 || pager.targetPage == 1 || nav.query.isNotEmpty() || tasksOpen || activeFilter || drilled) {
         when {
             nav.doc != null -> nav.closeDoc()
@@ -485,69 +632,24 @@ private fun Herdr(
             drilled -> nav.drilledSpace = null
         }
     }
-    LaunchedEffect(owner, activeMachineId, nav.showTasks, nav.showCold, nav.refresh, tree?.hasTasksExtension, tree?.hasCapturesExtension) {
-        if (nav.showTasks && !nav.showCold && tree?.hasTasksExtension == true) {
-            nav.tasks.load { Bridge.tasks() }
-        }
-        if (nav.showTasks && nav.showCold && tree?.hasCapturesExtension == true) {
-            nav.captures.load { Bridge.captures() }
-        }
-    }
     LaunchedEffect(pager.isScrollInProgress) {
         if (pager.isScrollInProgress) focus.clearFocus()
     }
     LaunchedEffect(panel) {
         if (panel) {
-            updater.checkBuild()
+            updater.checkAutomatically()
         } else nav.choosingFor = null
     }
     LaunchedEffect(owner, activeMachineId, nav.refresh) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            updater.checkBuild()
+            updater.checkAutomatically()
             nav.deskSignals.load { Bridge.deskSignals() }
         }
     }
-    LaunchedEffect(owner, activeMachineId, terminal, nav.refresh) {
-        val feed = nav.thread
+    val visit = nav.thread.takeIf { terminal != null }
+    LaunchedEffect(owner, activeMachineId, terminal, visit, shelf, nav.refresh) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var reconnecting = false
-            context.events(terminal).collect { event ->
-                when (event) {
-                    is Event.Spaces -> {
-                        nav.tree.accept(event.tree)
-                        ShareShortcuts.sync(context, event.tree.hasCapturesExtension)
-                        if (!event.tree.hasTasksExtension && !event.tree.hasCapturesExtension) nav.showTasks = false
-                        else if (nav.showTasks) {
-                            if (nav.showCold && event.tree.hasCapturesExtension) launch { nav.captures.load { Bridge.captures() } }
-                            else if (event.tree.hasTasksExtension) launch { nav.tasks.load { Bridge.tasks() } }
-                        }
-                        ReplyWatches.update(event.tree)
-                        if (!event.tree.online && terminal != null) feed.disconnected(event.tree.offlineReason)
-                        if (terminal == null) reconnecting = false
-                    }
-                    is Event.Thread -> {
-                        if (terminal != null) nav.cacheThread(terminal, event.transcript)
-                        feed.accept(event.transcript)
-                        reconnecting = false
-                    }
-                    is Event.Disconnected -> {
-                        if (!reconnecting) {
-                            reconnecting = true
-                            coroutineScope {
-                                launch {
-                                    nav.tree.load { Bridge.spaces().also { ReplyWatches.update(it) } }
-                                }
-                                if (terminal != null) launch {
-                                    feed.load { Bridge.transcript(terminal).also { nav.cacheThread(terminal, it) } }
-                                }
-                            }
-                        }
-                        if (nav.tree.error == null) nav.tree.disconnected(event.detail)
-                        if (terminal != null && feed.error == null) feed.disconnected(event.detail)
-                    }
-                    Event.Heartbeat -> Unit
-                }
-            }
+            nav.watch(context, activeMachine.id, terminal, visit, shelf)
         }
     }
     LaunchedEffect(tree, requested) {

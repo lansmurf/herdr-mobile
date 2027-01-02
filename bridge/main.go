@@ -225,7 +225,7 @@ func cmdServe(ctx context.Context, home string, args []string) error {
 		go startCloudflared(ctx, *httpAddr, id.ConfigDir)
 	}
 
-	handler := bearerAuth(id.Token, !*noAuth, mux)
+	handler := bearerAuth(id.Token, !*noAuth, compressResponses(mux))
 
 	if !*noIroh {
 		closeIroh, err := startIroh(ctx, id.IrohKey, *irohRelay, handler)

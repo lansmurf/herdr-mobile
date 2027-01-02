@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -436,14 +437,14 @@ func (m *mac) reloadLayout(ctx context.Context) {
 	m.hub.publish("*", true)
 }
 
-func (m *mac) hcMachines(ctx context.Context) []string {
+func (m *mac) hcMachines(ctx context.Context) ([]string, error) {
 	out := []string{}
 	if m.hc == "" {
-		return out
+		return out, nil
 	}
 	raw, err := command(ctx, 2, m.hc, "machine", "ls", "--json")
 	if err != nil {
-		return out
+		return nil, err
 	}
 	var res struct {
 		Machines []struct {
@@ -452,7 +453,7 @@ func (m *mac) hcMachines(ctx context.Context) []string {
 		} `json:"machines"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return out
+		return nil, err
 	}
 	for _, entry := range res.Machines {
 		name := strings.TrimSpace(entry.Name)
@@ -461,7 +462,31 @@ func (m *mac) hcMachines(ctx context.Context) []string {
 		}
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
+}
+
+func (m *mac) watchMachines(ctx context.Context) {
+	tick := time.NewTicker(keepalive)
+	defer tick.Stop()
+	for {
+		names, err := m.hcMachines(ctx)
+		if err != nil {
+			log.Printf("hc machine ls: %v", err)
+		} else {
+			m.mu.Lock()
+			changed := !slices.Equal(m.state.machines, names)
+			m.state.machines = names
+			m.mu.Unlock()
+			if changed {
+				m.hub.publish("", true)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 type createSpaceInput struct {
